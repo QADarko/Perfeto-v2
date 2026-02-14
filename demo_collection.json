@@ -1,0 +1,89 @@
+{
+  "info": {
+    "name": "Perfeto Demo Collection (Extended)",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "GET All Posts - should pass",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "x-perfeto-assert", "value": "status=200; max_ms=2500; header:content-type~application/json" }
+        ],
+        "url": { "raw": "https://jsonplaceholder.typicode.com/posts" }
+      }
+    },
+    {
+      "name": "GET Post 1 - jsonpath exists + equals",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "x-perfeto-assert", "value": "status=200; jsonpath_exists=$.id; jsonpath_eq=$.id:1; jsonpath_exists=$.title" }
+        ],
+        "url": { "raw": "https://jsonplaceholder.typicode.com/posts/1" }
+      }
+    },
+    {
+      "name": "GET Post 1 - header contains test",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "x-perfeto-assert", "value": "status=200; header:content-type~application/json" }
+        ],
+        "url": { "raw": "https://jsonplaceholder.typicode.com/posts/1" }
+      }
+    },
+    {
+      "name": "GET Post 1 - max_ms strict (might fail depending on network)",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "x-perfeto-assert", "value": "status=200; max_ms=200" }
+        ],
+        "url": { "raw": "https://jsonplaceholder.typicode.com/posts/1" }
+      }
+    },
+
+    {
+      "name": "NEGATIVE: Wrong status expected (should fail)",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "x-perfeto-assert", "value": "status=201" }
+        ],
+        "url": { "raw": "https://jsonplaceholder.typicode.com/posts/1" }
+      }
+    },
+    {
+      "name": "NEGATIVE: Wrong jsonpath_eq (should fail)",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "x-perfeto-assert", "value": "status=200; jsonpath_eq=$.id:999" }
+        ],
+        "url": { "raw": "https://jsonplaceholder.typicode.com/posts/1" }
+      }
+    },
+    {
+      "name": "NEGATIVE: jsonpath missing (should fail)",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "x-perfeto-assert", "value": "status=200; jsonpath_exists=$.does_not_exist" }
+        ],
+        "url": { "raw": "https://jsonplaceholder.typicode.com/posts/1" }
+      }
+    },
+    {
+      "name": "NEGATIVE: 404 Not Found (should fail by ok=false)",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "x-perfeto-assert", "value": "status=200" }
+        ],
+        "url": { "raw": "https://jsonplaceholder.typicode.com/does-not-exist" }
+      }
+    }
+  ]
+}
