@@ -8,6 +8,7 @@ import { DashboardPage } from './screens/DashboardPage';
 import { CollectionsPage } from './screens/CollectionsPage';
 import { RunPage } from './screens/RunPage';
 import { ReportsPage } from './screens/ReportsPage';
+import { AccountPage } from './screens/AccountPage';
 
 const App: React.FC = () => {
   return (
@@ -19,6 +20,7 @@ const App: React.FC = () => {
         <Route path="collections" element={<CollectionsPage />} />
         <Route path="run" element={<RunPage />} />
         <Route path="reports" element={<ReportsPage />} />
+        <Route path="account" element={<AccountPage />} />
         <Route index element={<Navigate to="/dashboard" replace />} />
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
       </Route>

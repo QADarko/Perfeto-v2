@@ -24,24 +24,49 @@ export const PieChart: React.FC<PieChartProps> = ({ passed, failed, size = 180, 
   const start = polar(0);
   const end = polar(passedDeg);
   const large = passedDeg > 180 ? 1 : 0;
+  // Full circle path (used for 100% passed or 100% failed so the arc doesn't degenerate)
+  const fullCirclePath = `M ${cx} ${cy - r} A ${r} ${r} 0 1 1 ${cx - 0.01} ${cy - r} Z`;
   const passedPath = passedDeg >= 360
-    ? `M ${cx} ${cy - r} A ${r} ${r} 0 1 1 ${cx - 0.01} ${cy - r}`
+    ? fullCirclePath
     : passedDeg <= 0
       ? ''
       : `M ${cx} ${cy} L ${start.x} ${start.y} A ${r} ${r} 0 ${large} 1 ${end.x} ${end.y} Z`;
   const failedPath = failedPct <= 0
     ? ''
-    : `M ${cx} ${cy} L ${end.x} ${end.y} A ${r} ${r} 0 ${passedDeg > 180 ? 1 : 0} 1 ${start.x} ${start.y} Z`;
+    : failedPct >= 100
+      ? fullCirclePath
+      : `M ${cx} ${cy} L ${end.x} ${end.y} A ${r} ${r} 0 ${passedDeg > 180 ? 1 : 0} 1 ${start.x} ${start.y} Z`;
 
   return (
-    <div className="pie-chart" style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
-      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} style={{ overflow: 'visible' }}>
+    <figure
+      className="pie-chart"
+      style={{
+        display: 'inline-flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        gap: 8,
+        flexShrink: 0,
+        margin: 0,
+        contain: 'layout',
+        position: 'relative',
+      }}
+      role="img"
+      aria-label={`${label}: Passed ${passedPct}%, Failed ${failedPct}%`}
+    >
+      <svg
+        width={size}
+        height={size}
+        viewBox={`0 0 ${size} ${size}`}
+        style={{ display: 'block', overflow: 'hidden', pointerEvents: 'none' }}
+        aria-hidden
+      >
         {passedPath && (
           <path
             d={passedPath}
             fill="var(--status-passed)"
             stroke="var(--color-panel)"
             strokeWidth={2}
+            pointerEvents="none"
           />
         )}
         {failedPath && (
@@ -50,16 +75,17 @@ export const PieChart: React.FC<PieChartProps> = ({ passed, failed, size = 180, 
             fill="var(--status-failed)"
             stroke="var(--color-panel)"
             strokeWidth={2}
+            pointerEvents="none"
           />
         )}
       </svg>
-      <div style={{ fontSize: 'var(--font-size-small)', color: 'var(--color-text-muted)', fontWeight: 600 }}>
+      <figcaption style={{ fontSize: 'var(--font-size-small)', color: 'var(--color-text-muted)', fontWeight: 600 }}>
         {label}
-      </div>
+      </figcaption>
       <div style={{ display: 'flex', gap: 12, fontSize: 'var(--font-size-small)' }}>
         <span style={{ color: 'var(--status-passed)' }}>Passed {passedPct}%</span>
         <span style={{ color: 'var(--status-failed)' }}>Failed {failedPct}%</span>
       </div>
-    </div>
+    </figure>
   );
 };

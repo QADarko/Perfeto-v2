@@ -16,6 +16,7 @@ export type CollectionSummary = {
 
 interface WorkspaceSidebarProps {
   workspaceName: string;
+  workspaceId: string;
   collections: CollectionSummary[];
   expanded: Record<string, boolean>;
   onToggleExpand: (name: string) => void;
@@ -48,6 +49,7 @@ function MethodBadge({ method }: { method: string }) {
 
 export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   workspaceName,
+  workspaceId,
   collections,
   expanded,
   onToggleExpand,
@@ -71,7 +73,8 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
     try {
       const form = new FormData();
       form.append('file', file);
-      const res = await authFetch(`${API_BASE_URL}/api/import-postman`, {
+      const url = `${API_BASE_URL}/api/import-postman?workspace_id=${encodeURIComponent(workspaceId)}`;
+      const res = await authFetch(url, {
         method: 'POST',
         body: form,
       });
@@ -96,7 +99,12 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       <div className="workspace-sidebar__header">
         <div className="workspace-sidebar__title">{workspaceName}</div>
         <div className="workspace-sidebar__actions">
-          <Button type="button" variant="ghost" className="workspace-sidebar__btn">
+          <Button
+            type="button"
+            variant="ghost"
+            className="workspace-sidebar__btn"
+            onClick={() => navigate('/collections', { state: { openRequestEditor: 'create' } })}
+          >
             New
           </Button>
           <Button

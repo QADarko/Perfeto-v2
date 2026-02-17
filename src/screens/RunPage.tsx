@@ -1,69 +1,130 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import { API_BASE_URL, useAuthenticatedFetch } from '../context/AuthContext';
+import { useWorkspace } from '../context/WorkspaceContext';
 import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { StatusPill } from '../components/ui/StatusPill';
+import type { RunResponse, RunPageState, RunMode } from '../types/api';
+
+const RUN_MODES: RunMode[] = [
+  'api',
+  'load',
+  'security',
+  'api+load',
+  'api+security',
+  'load+security',
+  'api+load+security',
+];
+
+const MODES_INCLUDE_LOAD: RunMode[] = ['load', 'api+load', 'load+security', 'api+load+security'];
+
+function getRunPageState(state: unknown): RunPageState {
+  if (state && typeof state === 'object' && !Array.isArray(state)) {
+    const s = state as Record<string, unknown>;
+    return {
+      initialScope: s.initialScope === 'single' ? 'single' : s.initialScope === 'collection' ? 'collection' : undefined,
+      initialUrl: typeof s.initialUrl === 'string' ? s.initialUrl : undefined,
+      initialMethod: typeof s.initialMethod === 'string' ? s.initialMethod : undefined,
+      initialMode: RUN_MODES.includes(s.initialMode as RunMode) ? (s.initialMode as RunMode) : undefined,
+      initialCollectionName: typeof s.initialCollectionName === 'string' ? s.initialCollectionName : undefined,
+    };
+  }
+  return {};
+}
+
+const VALID_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
+type HttpMethod = (typeof VALID_METHODS)[number];
+
+function parseMethod(value: unknown): HttpMethod {
+  if (typeof value === 'string' && VALID_METHODS.includes(value as HttpMethod)) return value as HttpMethod;
+  return 'GET';
+}
 
 export const RunPage: React.FC = () => {
   const location = useLocation();
-  const state = (location.state as any) || {};
+  const { currentWorkspace, currentEnvironment, collections, selectedCollection } = useWorkspace();
+  const state = useMemo(() => getRunPageState(location.state), [location.state]);
 
-  const initialScope: 'collection' | 'single' = state.initialScope === 'single' ? 'single' : 'collection';
-  const initialUrl: string = state.initialUrl || 'https://api.example.com/endpoint';
-  const validMethods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
-  const initialMethod = validMethods.includes(state.initialMethod) ? state.initialMethod : 'GET';
+  const initialScope: 'collection' | 'single' = state.initialScope ?? 'collection';
+  const initialUrl = state.initialUrl ?? 'https://api.example.com/endpoint';
+  const initialMethod = parseMethod(state.initialMethod);
+  const initialMode: RunMode = state.initialMode ?? 'api';
+  const initialCollection = state.initialCollectionName ?? selectedCollection ?? (collections[0]?.name ?? null);
 
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState(0);
   const [scope, setScope] = useState<'collection' | 'single'>(initialScope);
   const [requestUrl, setRequestUrl] = useState(initialUrl);
-  const [requestMethod, setRequestMethod] = useState<'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'>(initialMethod);
-  const [collectionName, setCollectionName] = useState('Default collection');
+  const [requestMethod, setRequestMethod] = useState<HttpMethod>(initialMethod);
+  const [collectionName, setCollectionName] = useState<string>(initialCollection ?? '');
   const [vus, setVus] = useState<number>(5);
   const [duration, setDuration] = useState<number>(5);
   const [timeout, setTimeoutVal] = useState<number>(30);
-  const [lastResult, setLastResult] = useState<any | null>(null);
+  const [lastResult, setLastResult] = useState<RunResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [mode, setMode] = useState<
-    'api' | 'load' | 'security' | 'api+load' | 'api+security' | 'load+security' | 'api+load+security'
-  >('api');
+  const [mode, setMode] = useState<RunMode>(initialMode);
   const authFetch = useAuthenticatedFetch();
+
+  const collectionOptions = useMemo(() => collections.map(c => c.name), [collections]);
+  const showLoadOptions = MODES_INCLUDE_LOAD.includes(mode);
+
+  useEffect(() => {
+    if (scope === 'collection' && collectionOptions.length > 0 && !collectionOptions.includes(collectionName)) {
+      setCollectionName(collectionOptions[0]);
+    }
+  }, [scope, collectionOptions, collectionName]);
+
+  useEffect(() => {
+    setLastResult(null);
+    setError(null);
+  }, [mode, scope, collectionName]);
 
   const startRun = async () => {
     if (running) return;
+    setLastResult(null);
+    setError(null);
     setRunning(true);
     setProgress(0);
-    setError(null);
 
     try {
       setProgress(15);
+      const body = {
+        scope,
+        mode,
+        workspace_id: currentWorkspace?.id ?? 'default',
+        environment: currentEnvironment || undefined,
+        collection_name: scope === 'collection' && collectionName ? collectionName : undefined,
+        url: scope === 'single' ? requestUrl : undefined,
+        method: scope === 'single' ? requestMethod : undefined,
+        timeout,
+        vus: showLoadOptions ? vus : undefined,
+        duration: showLoadOptions ? duration : undefined,
+      };
       const res = await authFetch(`${API_BASE_URL}/api/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          {
-            scope,
-            mode,
-            url: scope === 'single' ? requestUrl : undefined,
-            method: scope === 'single' ? requestMethod : undefined,
-            timeout,
-            vus,
-            duration,
-          },
-        ),
+        body: JSON.stringify(body),
       });
-      const json = await res.json().catch(() => ({}));
+      const raw = await res.json().catch(() => ({}));
       setProgress(90);
 
       if (!res.ok) {
-        setError((json.detail as string) || 'Run failed.');
+        const msg = typeof (raw as { detail?: string }).detail === 'string' ? (raw as { detail: string }).detail : 'Run failed.';
+        setError(msg);
         setLastResult(null);
       } else {
-        setLastResult(json);
+        setLastResult(raw as RunResponse);
       }
-    } catch (e: any) {
-      setError(e?.message || 'Network error.');
+    } catch (e: unknown) {
+      const message = e instanceof Error ? e.message : 'Network error.';
+      if (message === 'Failed to fetch' || message.toLowerCase().includes('fetch')) {
+        setError(`Backend unreachable at ${API_BASE_URL}. Start the server (e.g. npm run dev:backend) and click Retry.`);
+      } else if (message.toLowerCase().includes('auth') || message.includes('401')) {
+        setError('Session expired. Sign in again.');
+      } else {
+        setError(message);
+      }
       setLastResult(null);
     } finally {
       setRunning(false);
@@ -71,8 +132,8 @@ export const RunPage: React.FC = () => {
     }
   };
 
-  const status: 'queued' | 'running' | 'passed' =
-    running ? 'running' : progress === 100 && lastResult ? 'passed' : 'queued';
+  const runStatus: 'queued' | 'running' | 'passed' | 'failed' | 'warning' =
+    running ? 'running' : lastResult ? (lastResult.ui_status as 'passed' | 'failed' | 'warning') : 'queued';
 
   return (
     <div className="app-main__content">
@@ -81,7 +142,7 @@ export const RunPage: React.FC = () => {
           <h3 className="section-title" style={{ marginTop: 0 }}>
             Run configuration
           </h3>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 16, marginTop: 8 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', gap: 16, marginTop: 8 }}>
             <label className="field">
               <span className="field-label">Scope</span>
               <select
@@ -89,37 +150,45 @@ export const RunPage: React.FC = () => {
                 value={scope}
                 onChange={e => setScope(e.target.value === 'single' ? 'single' : 'collection')}
               >
-                <option value="collection">Collection</option>
-                <option value="single">Single request</option>
+                <option value="collection">Collection (automation)</option>
+                <option value="single">Manual API test</option>
               </select>
             </label>
             <label className="field">
               <span className="field-label">Environment</span>
-              <select className="field-select">
-                <option>PROD</option>
-                <option>STAGE</option>
-              </select>
+              <div className="badge-pill badge-pill--env" style={{ marginTop: 4, display: 'inline-block' }}>
+                {currentEnvironment || 'PROD'}
+              </div>
+              <span className="text-muted" style={{ fontSize: 'var(--font-size-tiny)', display: 'block', marginTop: 4 }}>
+                Change in header
+              </span>
             </label>
-            <label className="field">
-              <span className="field-label">VUs</span>
-              <input
-                className="field-input"
-                type="number"
-                value={vus}
-                min={1}
-                onChange={e => setVus(Number(e.target.value) || 1)}
-              />
-            </label>
-            <label className="field">
-              <span className="field-label">Duration (s)</span>
-              <input
-                className="field-input"
-                type="number"
-                value={duration}
-                min={1}
-                onChange={e => setDuration(Number(e.target.value) || 1)}
-              />
-            </label>
+            {showLoadOptions && (
+              <>
+                <label className="field">
+                  <span className="field-label">VUs</span>
+                  <input
+                    className="field-input"
+                    type="number"
+                    value={vus}
+                    min={1}
+                    max={20}
+                    onChange={e => setVus(Math.min(20, Math.max(1, Number(e.target.value) || 1)))}
+                  />
+                  <span className="text-muted" style={{ fontSize: 'var(--font-size-tiny)' }}>Max 20 (safety cap)</span>
+                </label>
+                <label className="field">
+                  <span className="field-label">Duration (s)</span>
+                  <input
+                    className="field-input"
+                    type="number"
+                    value={duration}
+                    min={1}
+                    onChange={e => setDuration(Math.max(1, Number(e.target.value) || 1))}
+                  />
+                </label>
+              </>
+            )}
             <label className="field">
               <span className="field-label">Timeout (s)</span>
               <input
@@ -127,7 +196,7 @@ export const RunPage: React.FC = () => {
                 type="number"
                 value={timeout}
                 min={1}
-                onChange={e => setTimeoutVal(Number(e.target.value) || 1)}
+                onChange={e => setTimeoutVal(Math.max(1, Number(e.target.value) || 1))}
               />
             </label>
           </div>
@@ -135,59 +204,20 @@ export const RunPage: React.FC = () => {
           <div style={{ marginTop: 16, display: 'flex', gap: 12, flexWrap: 'wrap' }}>
             <span className="field-label">Test types</span>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <Button
-                type="button"
-                variant={mode === 'api' ? 'primary' : 'outline'}
-                onClick={() => setMode('api')}
-              >
-                API
-              </Button>
-              <Button
-                type="button"
-                variant={mode === 'load' ? 'primary' : 'outline'}
-                onClick={() => setMode('load')}
-              >
-                Load
-              </Button>
-              <Button
-                type="button"
-                variant={mode === 'security' ? 'primary' : 'outline'}
-                onClick={() => setMode('security')}
-              >
-                Security
-              </Button>
-              <Button
-                type="button"
-                variant={mode === 'api+load' ? 'primary' : 'outline'}
-                onClick={() => setMode('api+load')}
-              >
-                API + Load
-              </Button>
-              <Button
-                type="button"
-                variant={mode === 'api+security' ? 'primary' : 'outline'}
-                onClick={() => setMode('api+security')}
-              >
-                API + Security
-              </Button>
-              <Button
-                type="button"
-                variant={mode === 'load+security' ? 'primary' : 'outline'}
-                onClick={() => setMode('load+security')}
-              >
-                Load + Security
-              </Button>
-              <Button
-                type="button"
-                variant={mode === 'api+load+security' ? 'primary' : 'outline'}
-                onClick={() => setMode('api+load+security')}
-              >
-                API + Load + Security
-              </Button>
+              {RUN_MODES.map(m => (
+                <Button
+                  key={m}
+                  type="button"
+                  variant={mode === m ? 'primary' : 'outline'}
+                  onClick={() => setMode(m)}
+                >
+                  {m.replace('+', ' + ')}
+                </Button>
+              ))}
             </div>
           </div>
 
-          <div style={{ marginTop: 16, display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 16 }}>
+          <div style={{ marginTop: 16, display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: 16 }}>
             {scope === 'single' ? (
               <>
                 <label className="field">
@@ -195,18 +225,14 @@ export const RunPage: React.FC = () => {
                   <select
                     className="field-select"
                     value={requestMethod}
-                    onChange={e =>
-                      setRequestMethod((e.target.value as any) || 'GET')
-                    }
+                    onChange={e => setRequestMethod(parseMethod(e.target.value))}
                   >
-                    <option value="GET">GET</option>
-                    <option value="POST">POST</option>
-                    <option value="PUT">PUT</option>
-                    <option value="PATCH">PATCH</option>
-                    <option value="DELETE">DELETE</option>
+                    {VALID_METHODS.map(m => (
+                      <option key={m} value={m}>{m}</option>
+                    ))}
                   </select>
                 </label>
-                <label className="field">
+                <label className="field" style={{ gridColumn: 'span 2' }}>
                   <span className="field-label">Request URL</span>
                   <input
                     className="field-input"
@@ -218,16 +244,20 @@ export const RunPage: React.FC = () => {
                 </label>
               </>
             ) : (
-              <label className="field">
+              <label className="field" style={{ gridColumn: 'span 2' }}>
                 <span className="field-label">Collection</span>
                 <select
                   className="field-select"
                   value={collectionName}
                   onChange={e => setCollectionName(e.target.value)}
                 >
-                  <option value="Default collection">Default collection</option>
-                  <option value="Smoke tests">Smoke tests</option>
-                  <option value="Regression">Regression</option>
+                  {collectionOptions.length === 0 ? (
+                    <option value="">No collections — import first</option>
+                  ) : (
+                    collectionOptions.map(name => (
+                      <option key={name} value={name}>{name}</option>
+                    ))
+                  )}
                 </select>
               </label>
             )}
@@ -235,11 +265,11 @@ export const RunPage: React.FC = () => {
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 24 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span className={`run-status-dot run-status-dot--${status}`} />
-              <StatusPill status={status === 'queued' ? 'queued' : status === 'running' ? 'running' : 'passed'} />
+              <span className={`run-status-dot run-status-dot--${runStatus}`} />
+              <StatusPill status={runStatus} />
             </div>
-            <Button type="button" onClick={startRun} loading={running}>
-              Start run
+            <Button type="button" size="large" onClick={startRun} loading={running} disabled={scope === 'collection' && !collectionName}>
+              Run test
             </Button>
           </div>
 
@@ -255,17 +285,26 @@ export const RunPage: React.FC = () => {
             Response
           </h3>
           {error && (
-            <p style={{ fontSize: 'var(--font-size-small)', color: 'var(--color-error)', marginTop: 0 }}>
-              {error}
-            </p>
+            <div style={{ marginBottom: 12 }}>
+              <p style={{ fontSize: 'var(--font-size-small)', color: 'var(--color-error)', marginTop: 0, marginBottom: 8 }}>
+                {error}
+              </p>
+              <Button type="button" variant="outline" onClick={startRun} disabled={running}>
+                Retry
+              </Button>
+            </div>
           )}
           {lastResult ? (
             <div>
+              <p style={{ fontSize: 'var(--font-size-small)', color: 'var(--color-text-muted)', marginTop: 0, marginBottom: 8 }}>
+                You ran: {mode.replace('+', ' + ')} • Env: {currentEnvironment || 'PROD'}
+                {scope === 'collection' && collectionName ? ` • Collection: ${collectionName}` : ''}
+                {showLoadOptions ? ` • VUs: ${vus} • Duration: ${duration}s` : ''}
+              </p>
               <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 12, flexWrap: 'wrap' }}>
-                <StatusPill status={lastResult.ui_status === 'failed' ? 'failed' : 'passed'} />
+                <StatusPill status={lastResult.ui_status as 'passed' | 'failed' | 'warning'} />
                 <span style={{ fontSize: 'var(--font-size-small)', color: 'var(--color-text-muted)' }}>
-                  Scope:{' '}
-                  {scope === 'single' ? `Single request (${requestUrl || 'URL not set'})` : `Collection (${collectionName})`}
+                  {scope === 'single' ? `Single request (${requestUrl || 'URL'})` : `Collection: ${collectionName || '—'}`}
                 </span>
               </div>
               <pre
@@ -273,10 +312,9 @@ export const RunPage: React.FC = () => {
                   margin: 0,
                   padding: '12px 14px',
                   borderRadius: 12,
-                  border: '1px solid var(--color-border-subtle)',
+                  border: '1px solid var(--color-border-card)',
                   background: 'var(--color-panel-secondary)',
-                  fontFamily:
-                    'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
                   fontSize: '12px',
                   maxHeight: 260,
                   overflow: 'auto',
@@ -287,7 +325,7 @@ export const RunPage: React.FC = () => {
             </div>
           ) : !error ? (
             <p style={{ fontSize: 'var(--font-size-small)', color: 'var(--color-text-muted)', margin: 0 }}>
-              No runs yet. Configure a scope and start a run to see the response summary here.
+              No runs yet. Configure scope and start a run to see the response here.
             </p>
           ) : null}
         </Card>
@@ -295,4 +333,3 @@ export const RunPage: React.FC = () => {
     </div>
   );
 };
-

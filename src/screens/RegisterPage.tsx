@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Button } from '../components/ui/Button';
+import { AppLogo } from '../components/layout/AppLogo';
 import { useAuth } from '../context/AuthContext';
 
 export const RegisterPage: React.FC = () => {
@@ -33,9 +34,7 @@ export const RegisterPage: React.FC = () => {
   return (
     <div className="login-page">
       <div className="login-card">
-        <div className="app-logo" style={{ marginBottom: 16 }}>
-          <span className="app-logo--fallback">Perfeto</span>
-        </div>
+        <AppLogo variant="auth" />
         <h2 className="section-title" style={{ marginTop: 0 }}>
           Create account
         </h2>
@@ -77,7 +76,7 @@ export const RegisterPage: React.FC = () => {
           </Button>
         </form>
         <p style={{ marginTop: 16, fontSize: 'var(--font-size-small)', color: 'var(--color-text-muted)' }}>
-          Already have an account? <Link to="/login" style={{ color: 'var(--color-accent-primary)' }}>Sign in</Link>
+          Already have an account? <Link to="/login" className="link">Sign in</Link>
         </p>
       </div>
     </div>

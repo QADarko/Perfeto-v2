@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Button } from '../components/ui/Button';
+import { AppLogo } from '../components/layout/AppLogo';
 import { useAuth } from '../context/AuthContext';
 
 export const LoginPage: React.FC = () => {
@@ -43,9 +44,7 @@ export const LoginPage: React.FC = () => {
   return (
     <div className="login-page">
       <div className="login-card">
-        <div className="app-logo" style={{ marginBottom: 16 }}>
-          <span className="app-logo--fallback">Perfeto</span>
-        </div>
+        <AppLogo variant="auth" />
         <h2 className="section-title" style={{ marginTop: 0 }}>
           Sign in to Perfeto
         </h2>
@@ -90,12 +89,12 @@ export const LoginPage: React.FC = () => {
               autoComplete="current-password"
             />
           </label>
-          <Button type="button" disabled={loading} onClick={doLogin}>
-            {loading ? 'Signing in…' : 'Continue'}
+          <Button type="submit" size="large" disabled={loading} onClick={doLogin}>
+            {loading ? 'Signing in…' : 'Sign in'}
           </Button>
         </form>
         <p style={{ marginTop: 16, fontSize: 'var(--font-size-small)', color: 'var(--color-text-muted)' }}>
-          No account? <Link to="/register" style={{ color: 'var(--color-accent-primary)' }}>Register</Link>
+          No account? <Link to="/register" className="link">Register</Link>
         </p>
         <p style={{ marginTop: 12, fontSize: 'var(--font-size-tiny)', color: 'var(--color-text-muted)', opacity: 0.85 }}>
           Default admin: <code style={{ fontSize: 'inherit' }}>admin@perfeto.local</code> / <code style={{ fontSize: 'inherit' }}>Admin123!</code>

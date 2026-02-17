@@ -1,10 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { API_BASE_URL, useAuthenticatedFetch } from '../context/AuthContext';
+import { useWorkspace } from '../context/WorkspaceContext';
 import { Card } from '../components/ui/Card';
 import { KpiCard } from '../components/ui/KpiCard';
 import { Table } from '../components/ui/Table';
+import { Button } from '../components/ui/Button';
 import { PieChart } from '../components/ui/PieChart';
+import { BarChart } from '../components/ui/BarChart';
 import { formatDuration, formatDateTimeUTC } from '../utils/reportFormat';
+
+const SEC_HEADERS = [
+  'strict-transport-security',
+  'content-security-policy',
+  'x-frame-options',
+  'x-content-type-options',
+  'referrer-policy',
+  'permissions-policy',
+];
 
 type ReportSummary = {
   id: string;
@@ -16,6 +29,8 @@ type ReportSummary = {
 };
 
 export const ReportsPage: React.FC = () => {
+  const { currentWorkspace } = useWorkspace();
+  const [searchParams] = useSearchParams();
   const [reports, setReports] = useState<ReportSummary[]>([]);
   const [selected, setSelected] = useState<ReportSummary | null>(null);
   const [details, setDetails] = useState<any | null>(null);
@@ -23,24 +38,29 @@ export const ReportsPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const authFetch = useAuthenticatedFetch();
   const selectedIdRef = useRef<string | null>(null);
+  const workspaceId = currentWorkspace?.id ?? 'default';
 
   useEffect(() => {
     const load = async () => {
       try {
-        const res = await authFetch(`${API_BASE_URL}/api/reports`);
+        const url = `${API_BASE_URL}/api/reports?workspace_id=${encodeURIComponent(workspaceId)}`;
+        const res = await authFetch(url);
         const json = await res.json().catch(() => ({}));
         if (!res.ok) {
           setError((json.detail as string) || 'Unable to load reports.');
           return;
         }
-        setReports(Array.isArray(json) ? json : []);
-        if (Array.isArray(json) && json.length) setSelected(json[0]);
+        const list = Array.isArray(json) ? json : [];
+        setReports(list);
+        const preferredId = searchParams.get('selected');
+        const preferred = list.find((r: ReportSummary) => r.id === preferredId);
+        setSelected(preferred ?? list[0] ?? null);
       } catch (e: any) {
         setError(e?.message || 'Network error while loading reports.');
       }
     };
     load();
-  }, [authFetch]);
+  }, [authFetch, workspaceId, searchParams]);
 
   const filteredReports = useMemo(() => {
     if (filterType === 'all') return reports;
@@ -58,7 +78,8 @@ export const ReportsPage: React.FC = () => {
     setDetails(null); // clear so we don't show previous report's content (avoids double pie when switching)
     const loadDetails = async () => {
       try {
-        const res = await authFetch(`${API_BASE_URL}/api/reports/${reportId}`);
+        const url = `${API_BASE_URL}/api/reports/${reportId}?workspace_id=${encodeURIComponent(workspaceId)}`;
+        const res = await authFetch(url);
         const json = await res.json().catch(() => null);
         if (!res.ok || json == null) return;
         if (selectedIdRef.current === reportId) setDetails(json);
@@ -67,7 +88,7 @@ export const ReportsPage: React.FC = () => {
       }
     };
     loadDetails();
-  }, [selected, authFetch]);
+  }, [selected, authFetch, workspaceId]);
 
   const exportJson = () => {
     if (!selected || !details) return;
@@ -84,67 +105,95 @@ export const ReportsPage: React.FC = () => {
     window.print();
   };
 
-  const renderFunctionalBlock = (d: any) => (
-    <>
-      <div className="kpi-grid">
-        <KpiCard label="Total" value={d.count ?? '—'} />
-        <KpiCard label="Passed" value={d.passed ?? '—'} />
-        <KpiCard label="Failed" value={d.failed ?? '—'} />
-        <KpiCard label="Duration" value={formatDuration(d.started_at, d.finished_at)} />
-      </div>
-      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 24, marginTop: 16, flexWrap: 'wrap' }}>
-        <PieChart passed={Number(d.passed) || 0} failed={Number(d.failed) || 0} label="API results" />
-      </div>
-      <h3 className="section-title">Details</h3>
-      <Table>
-        <thead>
-          <tr>
-            <th>Request</th>
-            <th>Method</th>
-            <th>Status</th>
-            <th>ms</th>
-            <th>OK</th>
-            <th>Error</th>
-          </tr>
-        </thead>
-        <tbody>
-          {(d.results || []).map((r: any, idx: number) => (
-            <tr key={idx}>
-              <td>{r.name_path}</td>
-              <td>{r.method}</td>
-              <td>{r.status}</td>
-              <td>{r.elapsed_ms}</td>
-              <td>{r.ok ? '✅' : '❌'}</td>
-              <td>{r.error || ''}</td>
+  const renderFunctionalBlock = (d: any, opts?: { barColor?: string }) => {
+    const results = d.results || [];
+    const barItems = results
+      .map((r: any) => ({ label: (r.name_path || '').split('/').pop() || r.name_path || '—', value: Number(r.elapsed_ms) || 0 }))
+      .filter((x: { label: string; value: number }) => x.label);
+    const barColor = opts?.barColor ?? 'var(--color-accent-primary)';
+    return (
+      <>
+        <div className="kpi-grid">
+          <KpiCard label="Total" value={d.count ?? '—'} />
+          <KpiCard label="Passed" value={d.passed ?? '—'} />
+          <KpiCard label="Failed" value={d.failed ?? '—'} />
+          <KpiCard label="Duration" value={formatDuration(d.started_at, d.finished_at)} />
+          <KpiCard label="Avg ms" value={d.avg_ms != null ? `${d.avg_ms}` : '—'} />
+          <KpiCard label="P95 ms" value={d.p95_ms != null ? `${d.p95_ms}` : '—'} />
+          <KpiCard label="P99 ms" value={d.p99_ms != null ? `${d.p99_ms}` : '—'} />
+        </div>
+        <div key="api-charts" className="report-charts-row">
+          <PieChart key="api-pie" passed={Number(d.passed) || 0} failed={Number(d.failed) || 0} label="API results" />
+          {barItems.length > 0 && <BarChart items={barItems} title="Response time by request" valueLabel="ms" barColor={barColor} />}
+        </div>
+        <h3 className="report-details-title">Details</h3>
+        <Table>
+          <thead>
+            <tr>
+              <th>Request</th>
+              <th>Method</th>
+              <th>Status</th>
+              <th>ms</th>
+              <th>OK</th>
+              <th>Error</th>
+              {results.some((r: any) => r.assertions?.length) && <th>Assertions</th>}
             </tr>
-          ))}
-        </tbody>
-      </Table>
-    </>
-  );
+          </thead>
+          <tbody>
+            {results.map((r: any, idx: number) => (
+              <tr key={idx}>
+                <td>{r.name_path}</td>
+                <td>{r.method}</td>
+                <td>{r.status}</td>
+                <td>{r.elapsed_ms}</td>
+                <td>{r.ok ? '✅' : '❌'}</td>
+                <td>{r.error || ''}</td>
+                {results.some((x: any) => x.assertions?.length) && (
+                  <td style={{ fontSize: 'var(--font-size-tiny)' }}>
+                    {(r.assertions || []).map((a: any, i: number) => (a.ok ? '✅' : '❌') + (a.message ? ` ${a.message}` : '')).join('; ') || '—'}
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </Table>
+      </>
+    );
+  };
 
-  const renderLoadBlock = (d: any) => {
+  const renderLoadBlock = (d: any, opts?: { barColor?: string }) => {
     const byRequest = d.by_request || {};
     const rows = Object.entries(byRequest) as [string, any][];
+    const barItems = rows.map(([name, stats]) => ({
+      label: name.split('/').pop() || name,
+      value: stats.p95_ms ?? stats.avg_ms ?? 0,
+    }));
+    const barColor = opts?.barColor ?? 'var(--brand-load)';
     return (
       <>
         <div className="kpi-grid">
           <KpiCard label="VUs" value={d.vus ?? '—'} />
           <KpiCard label="Samples" value={d.samples ?? '—'} />
-          <KpiCard label="P95" value={d.p95_ms != null ? `${d.p95_ms} ms` : '—'} />
+          <KpiCard label="RPS" value={d.rps != null ? d.rps : '—'} />
+          <KpiCard label="Error %" value={d.error_rate_pct != null ? `${d.error_rate_pct}%` : '—'} />
+          <KpiCard label="P50 ms" value={d.p50_ms != null ? `${d.p50_ms}` : '—'} />
+          <KpiCard label="P95 ms" value={d.p95_ms != null ? `${d.p95_ms}` : '—'} />
+          <KpiCard label="P99 ms" value={d.p99_ms != null ? `${d.p99_ms}` : '—'} />
           <KpiCard label="Duration" value={formatDuration(d.started_at, d.finished_at)} />
           <KpiCard label="Failed" value={d.failed ?? '—'} />
         </div>
-        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 24, marginTop: 16, flexWrap: 'wrap' }}>
-          <PieChart passed={Number(d.ok) || 0} failed={Number(d.failed) || 0} label="Samples" />
+        <div key="load-charts" className="report-charts-row">
+          <PieChart key="load-pie" passed={Number(d.ok) || 0} failed={Number(d.failed) || 0} label="Samples" />
+          {barItems.length > 0 && <BarChart items={barItems} title="P95 latency by request" valueLabel="ms" barColor={barColor} />}
         </div>
-        <h3 className="section-title">Details by request</h3>
+        <h3 className="report-details-title">Details by request</h3>
         <Table>
           <thead>
             <tr>
               <th>Request</th>
               <th>Samples</th>
               <th>Avg ms</th>
+              <th>P50 ms</th>
               <th>P95 ms</th>
               <th>Failed</th>
             </tr>
@@ -155,6 +204,7 @@ export const ReportsPage: React.FC = () => {
                 <td>{name}</td>
                 <td>{stats.samples ?? '—'}</td>
                 <td>{stats.avg_ms != null ? stats.avg_ms : '—'}</td>
+                <td>{stats.p50_ms != null ? stats.p50_ms : '—'}</td>
                 <td>{stats.p95_ms != null ? stats.p95_ms : '—'}</td>
                 <td>{stats.failed ?? 0}</td>
               </tr>
@@ -167,31 +217,61 @@ export const ReportsPage: React.FC = () => {
 
   const renderSecurityBlock = (d: any) => {
     const findings = d.findings || [];
+    const total = findings.length || 1;
+    // Support both f.https (perfeto) and f.https_ok (legacy) per finding
+    const compliant = findings.filter((f: any) => (f.https === true || f.https_ok === true) && (f.missing_headers || []).length === 0).length;
+    const compliancePct = Math.round((100 * compliant) / total);
+    const barItems = findings.map((f: any) => {
+      const missing = (f.missing_headers || []).length;
+      const isHttps = f.https === true || f.https_ok === true;
+      const score = isHttps ? Math.max(0, 100 - missing * 15) : 0;
+      return { label: (f.name_path || '—').split('/').pop() || f.name_path || '—', value: score };
+    });
     return (
       <>
         <div className="kpi-grid">
           <KpiCard label="Endpoints" value={d.count ?? '—'} />
           <KpiCard label="HTTPS OK" value={d.https_ok ?? '—'} />
+          <KpiCard label="Compliant" value={compliant} />
+          <KpiCard label="Compliance %" value={`${compliancePct}%`} />
           <KpiCard label="Weak / missing" value={d.weak_or_missing ?? '—'} />
           <KpiCard label="Duration" value={formatDuration(d.started_at, d.finished_at)} />
         </div>
-        <h3 className="section-title">Security findings</h3>
+        <div key="security-charts" className="report-charts-row">
+          <PieChart key="security-pie" passed={compliant} failed={total - compliant} label="Security compliance" />
+          {barItems.length > 0 && <BarChart items={barItems} title="Security score by endpoint" valueLabel="%" barColor="var(--status-passed)" />}
+        </div>
+        <h3 className="report-details-title">Security findings</h3>
         <Table>
           <thead>
             <tr>
               <th>Request</th>
               <th>HTTPS</th>
-              <th>Missing security headers</th>
+              <th>Score</th>
+              {SEC_HEADERS.map(h => (
+                <th key={h} style={{ fontSize: 'var(--font-size-tiny)' }}>{h.replace(/-/g, ' ')}</th>
+              ))}
+              <th>Missing</th>
             </tr>
           </thead>
           <tbody>
-            {findings.map((f: any, idx: number) => (
-              <tr key={idx}>
-                <td>{f.name_path ?? '—'}</td>
-                <td>{f.https ? '✅' : '❌'}</td>
-                <td>{(f.missing_headers || []).length ? f.missing_headers.join(', ') : '—'}</td>
-              </tr>
-            ))}
+            {findings.map((f: any, idx: number) => {
+              const missing = f.missing_headers || [];
+              const present = f.present_headers || {};
+              const isHttps = f.https === true || f.https_ok === true;
+              const score = isHttps ? Math.max(0, 100 - missing.length * 15) : 0;
+              return (
+                <tr key={idx}>
+                  <td>{f.name_path ?? '—'}</td>
+                  <td>{isHttps ? '✅' : '❌'}</td>
+                  <td>{score}%</td>
+                  {SEC_HEADERS.map(h => (
+                    <td key={h}>{h in present ? '✅' : '❌'}</td>
+                  ))}
+                  <td style={{ fontSize: 'var(--font-size-tiny)' }}>{missing.length ? missing.join(', ') : '—'}</td>
+                </tr>
+              );
+            })}
           </tbody>
         </Table>
       </>
@@ -200,7 +280,7 @@ export const ReportsPage: React.FC = () => {
 
   return (
     <div className="app-main__content">
-      <section style={{ marginTop: 24 }}>
+      <section>
         <Card>
           <h3 className="section-title" style={{ marginTop: 0 }}>
             Reports history
@@ -256,138 +336,71 @@ export const ReportsPage: React.FC = () => {
         </Card>
       </section>
 
-      <section style={{ marginTop: 24 }}>
+      <section>
         <Card>
           <h3 className="section-title" style={{ marginTop: 0 }}>
             Selected report
           </h3>
           {selected ? (
-            <div key={selected.id}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+            <div key={selected.id} className="report-view">
+              <div className="report-view__summary">
                 <span className="badge-pill">Type: {selected.type}</span>
                 <span className="badge-pill">Collection: {selected.primary_collection ?? '—'}</span>
                 <span className="badge-pill">Started: {formatDateTimeUTC(selected.started_at)}</span>
                 <span className="badge-pill">Finished: {formatDateTimeUTC(selected.finished_at)}</span>
                 {details && (
                   <span className="no-print" style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
-                    <button type="button" className="field-select" style={{ padding: '6px 12px', cursor: 'pointer' }} onClick={exportJson}>
+                    <Button type="button" variant="outline" size="small" onClick={exportJson}>
                       Export JSON
-                    </button>
-                    <button type="button" className="field-select" style={{ padding: '6px 12px', cursor: 'pointer' }} onClick={exportPrint}>
+                    </Button>
+                    <Button type="button" variant="outline" size="small" onClick={exportPrint}>
                       Print / Save as PDF
-                    </button>
+                    </Button>
                   </span>
                 )}
               </div>
-              {details && details.type === 'functional' && renderFunctionalBlock(details)}
-              {details && details.type === 'load' && renderLoadBlock(details)}
-              {details && details.type === 'security' && renderSecurityBlock(details)}
+              {details && details.type === 'functional' && (
+                <Card className="report-section report-section--api">
+                  <h3 className="report-section-title">API summary</h3>
+                  {renderFunctionalBlock(details, { barColor: 'var(--brand-api)' })}
+                </Card>
+              )}
+              {details && details.type === 'load' && (
+                <Card className="report-section report-section--load">
+                  <h3 className="report-section-title">Load summary</h3>
+                  {renderLoadBlock(details, { barColor: 'var(--brand-load)' })}
+                </Card>
+              )}
+              {details && details.type === 'security' && (
+                <Card className="report-section report-section--security">
+                  <h3 className="report-section-title">Security summary</h3>
+                  {renderSecurityBlock(details)}
+                </Card>
+              )}
+              {details && !['functional', 'load', 'security', 'suite'].includes(details.type) && (
+                <p className="text-muted" style={{ marginTop: 12 }}>
+                  Report type &quot;{details.type}&quot; has no dedicated view. Use Export JSON to inspect.
+                </p>
+              )}
               {details && details.type === 'suite' && (
                 <>
-                  <div className="kpi-grid">
-                    {details.api && (
-                      <>
-                        <KpiCard label="API Passed" value={details.api.passed ?? '—'} />
-                        <KpiCard label="API Failed" value={details.api.failed ?? '—'} />
-                      </>
-                    )}
-                    {details.load && (
-                      <>
-                        <KpiCard label="Load P95" value={details.load.p95_ms != null ? `${details.load.p95_ms} ms` : '—'} />
-                        <KpiCard label="Load Failed" value={details.load.failed ?? '—'} />
-                      </>
-                    )}
-                    {details.security && (
-                      <KpiCard label="Security weak" value={details.security.weak_or_missing ?? '—'} />
-                    )}
-                  </div>
                   {details.api && (
-                    <div style={{ marginTop: 24 }}>
-                      <h3 className="section-title">API results</h3>
-                      <div style={{ marginBottom: 16 }}>
-                        <PieChart passed={Number(details.api.passed) || 0} failed={Number(details.api.failed) || 0} label="API" />
-                      </div>
-                      <Table>
-                        <thead>
-                          <tr>
-                            <th>Request</th>
-                            <th>Method</th>
-                            <th>Status</th>
-                            <th>ms</th>
-                            <th>OK</th>
-                            <th>Error</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {(details.api.results || []).map((r: any, idx: number) => (
-                            <tr key={idx}>
-                              <td>{r.name_path}</td>
-                              <td>{r.method}</td>
-                              <td>{r.status}</td>
-                              <td>{r.elapsed_ms}</td>
-                              <td>{r.ok ? '✅' : '❌'}</td>
-                              <td>{r.error || ''}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </Table>
-                    </div>
+                    <Card key="suite-api" className="report-section report-section--api">
+                      <h3 className="report-section-title">API results</h3>
+                      {renderFunctionalBlock(details.api, { barColor: 'var(--brand-api)' })}
+                    </Card>
                   )}
                   {details.load && (
-                    <div style={{ marginTop: 24 }}>
-                      <h3 className="section-title">Load results</h3>
-                      {(() => {
-                        const byRequest = details.load.by_request || {};
-                        const rows = Object.entries(byRequest) as [string, any][];
-                        return (
-                          <Table>
-                            <thead>
-                              <tr>
-                                <th>Request</th>
-                                <th>Samples</th>
-                                <th>Avg ms</th>
-                                <th>P95 ms</th>
-                                <th>Failed</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {rows.map(([name, stats]) => (
-                                <tr key={name}>
-                                  <td>{name}</td>
-                                  <td>{stats.samples ?? '—'}</td>
-                                  <td>{stats.avg_ms != null ? stats.avg_ms : '—'}</td>
-                                  <td>{stats.p95_ms != null ? stats.p95_ms : '—'}</td>
-                                  <td>{stats.failed ?? 0}</td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </Table>
-                        );
-                      })()}
-                    </div>
+                    <Card key="suite-load" className="report-section report-section--load">
+                      <h3 className="report-section-title">Load results</h3>
+                      {renderLoadBlock(details.load, { barColor: 'var(--brand-load)' })}
+                    </Card>
                   )}
                   {details.security && (
-                    <div style={{ marginTop: 24 }}>
-                      <h3 className="section-title">Security results</h3>
-                      <Table>
-                        <thead>
-                          <tr>
-                            <th>Request</th>
-                            <th>HTTPS</th>
-                            <th>Missing security headers</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {(details.security.findings || []).map((f: any, idx: number) => (
-                            <tr key={idx}>
-                              <td>{f.name_path ?? '—'}</td>
-                              <td>{f.https ? '✅' : '❌'}</td>
-                              <td>{(f.missing_headers || []).length ? f.missing_headers.join(', ') : '—'}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </Table>
-                    </div>
+                    <Card key="suite-security" className="report-section report-section--security">
+                      <h3 className="report-section-title">Security results</h3>
+                      {renderSecurityBlock(details.security)}
+                    </Card>
                   )}
                 </>
               )}

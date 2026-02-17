@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import re
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, UploadFile, File, Request
@@ -11,7 +13,12 @@ import perfeto
 import json
 import dataclasses
 
-from backend import auth
+from backend import auth, workspaces
+
+# Safe report id: alphanumeric, underscore, hyphen only (no path traversal)
+REPORT_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]+$")
+# Group/name_path: no ".." or absolute path segments
+UNSAFE_PATH_RE = re.compile(r"\.\.|/\.\.|\\\\|[\x00-\x1f]")
 
 
 class RunRequest(BaseModel):
@@ -25,6 +32,9 @@ class RunRequest(BaseModel):
         "load+security",
         "api+load+security",
     ] = "api"
+    workspace_id: Optional[str] = None
+    environment: Optional[str] = None
+    collection_name: Optional[str] = None  # when scope=collection: run only this group
     url: Optional[HttpUrl] = None
     method: Optional[str] = None
     timeout: int = perfeto.DEFAULT_TIMEOUT_S
@@ -43,6 +53,34 @@ class RequestSummary(BaseModel):
     url: str
 
 
+class RequestDetail(BaseModel):
+    """Full request for editing: name_path, method, url, headers, body."""
+    name_path: str
+    method: str
+    url: str
+    headers: Dict[str, str] = {}
+    body: Optional[str] = None
+
+
+class CreateRequestRequest(BaseModel):
+    """Create a new API request in a collection group."""
+    group_name: str
+    name: str  # request name (will form name_path = group_name/name)
+    method: str = "GET"
+    url: str = ""
+    headers: Optional[Dict[str, str]] = None
+    body: Optional[str] = None
+
+
+class UpdateRequestRequest(BaseModel):
+    """Update an existing request by name_path."""
+    name_path: str
+    method: Optional[str] = None
+    url: Optional[str] = None
+    headers: Optional[Dict[str, str]] = None
+    body: Optional[str] = None
+
+
 class CollectionSummary(BaseModel):
     name: str
     requests: List[RequestSummary]
@@ -55,6 +93,7 @@ class ReportSummary(BaseModel):
     started_at: Optional[str]
     finished_at: Optional[str]
     primary_collection: Optional[str]
+    status: Optional[str] = None  # "passed" | "failed" | "warning"
 
 
 class RegisterRequest(BaseModel):
@@ -69,6 +108,15 @@ class TokenResponse(BaseModel):
 
 class MeResponse(BaseModel):
     email: str
+
+
+class WorkspaceItem(BaseModel):
+    id: str
+    name: str
+
+
+class CreateWorkspaceRequest(BaseModel):
+    name: str
 
 
 security = HTTPBearer(auto_error=False)
@@ -87,11 +135,54 @@ def get_current_user(
     return email
 
 
+def resolve_workspace_for_user(
+    workspace_id: Optional[str],
+    email: str,
+) -> str:
+    """
+    Resolve workspace_id to a validated id the user is allowed to access.
+    Raises HTTP 403 if the user does not own the workspace.
+    """
+    workspaces.ensure_default_workspace_for_user(email)
+    wid = workspace_id or workspaces.DEFAULT_WORKSPACE_ID
+    if not workspaces.user_can_access_workspace(email, wid):
+        raise HTTPException(status_code=403, detail="Access denied to this workspace")
+    return wid
+
+
+def validate_report_id(report_id: str) -> None:
+    """Reject report_id that could lead to path traversal."""
+    if not report_id or not REPORT_ID_PATTERN.match(report_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid report id; use only letters, numbers, underscore, hyphen, and dot",
+        )
+    if ".." in report_id or "/" in report_id or "\\" in report_id:
+        raise HTTPException(status_code=400, detail="Invalid report id")
+
+
+def validate_safe_name(name: str, field: str = "name") -> None:
+    """Reject names that could be used for path traversal or injection."""
+    if not name or UNSAFE_PATH_RE.search(name):
+        raise HTTPException(status_code=400, detail=f"Invalid {field}")
+
+
 app = FastAPI(title="Perfeto API", version="1.0.0")
 
+# Security headers for all responses (internal data protection)
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
+_cors_origins = os.environ.get("PERFETO_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").strip().split(",")
+_cors_origins = [o.strip() for o in _cors_origins if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -142,8 +233,26 @@ def me(email: str = Depends(get_current_user)) -> MeResponse:
     return MeResponse(email=email)
 
 
+@app.get("/api/workspaces", response_model=List[WorkspaceItem])
+def list_workspaces_endpoint(email: str = Depends(get_current_user)) -> List[WorkspaceItem]:
+    workspaces.ensure_default_workspace_for_user(email)
+    items = workspaces.list_workspaces(email)
+    return [WorkspaceItem(id=w["id"], name=w["name"]) for w in items]
+
+
+@app.post("/api/workspaces", response_model=WorkspaceItem)
+def create_workspace_endpoint(
+    body: CreateWorkspaceRequest, email: str = Depends(get_current_user)
+) -> WorkspaceItem:
+    name = (body.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Workspace name is required")
+    w = workspaces.create_workspace(email, name)
+    return WorkspaceItem(id=w["id"], name=w["name"])
+
+
 @app.post("/api/run", response_model=RunResponse)
-def run_tests(req: RunRequest, _: str = Depends(get_current_user)) -> RunResponse:
+def run_tests(req: RunRequest, email: str = Depends(get_current_user)) -> RunResponse:
     """
     High-level run endpoint used by the UI.
 
@@ -177,7 +286,29 @@ def run_tests(req: RunRequest, _: str = Depends(get_current_user)) -> RunRespons
             return RunResponse(ui_status=ui_status, payload=payload)
 
         # Collection‑based flows use the existing Perfeto runners.
-        all_reqs, env = perfeto.load_project_collection_env()
+        workspace_id = resolve_workspace_for_user(req.workspace_id, email)
+        if req.vus is not None and req.vus > perfeto.MAX_VUS_CAP:
+            raise HTTPException(
+                status_code=400,
+                detail=f"vus cannot exceed {perfeto.MAX_VUS_CAP} (safety cap)",
+            )
+        all_reqs, env = perfeto.load_project_collection_env(workspace_id, req.environment)
+        # Optionally restrict to one collection (group) by name_path prefix
+        if req.collection_name and (req.collection_name or "").strip():
+            cn = (req.collection_name or "").strip()
+            def in_collection(r: Any) -> bool:
+                np = r.name_path or ""
+                if np == cn or np.startswith(cn + "/"):
+                    return True
+                if cn == "Default" and "/" not in np:
+                    return True
+                return False
+            all_reqs = [r for r in all_reqs if in_collection(r)]
+            if not all_reqs:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"No requests in collection '{cn}'. Add requests or choose another collection.",
+                )
         vus = req.vus or 5
         duration = req.duration or 30
 
@@ -197,20 +328,20 @@ def run_tests(req: RunRequest, _: str = Depends(get_current_user)) -> RunRespons
         # Map modes to payloads / status.
         if req.mode == "api":
             assert api is not None
-            # persist report for history
-            perfeto.save_run_and_report(api, "api")
+            # persist report for history (use absolute reports dir so list/get find the file)
+            perfeto.save_run_and_report(api, "api", workspace_id, workspaces.get_reports_dir(workspace_id))
             ui_status = "passed" if int(api.get("failed", 0)) == 0 else "failed"
             return RunResponse(ui_status=ui_status, payload=api)
 
         if req.mode == "load":
             assert load is not None
-            perfeto.save_run_and_report(load, "load")
+            perfeto.save_run_and_report(load, "load", workspace_id, workspaces.get_reports_dir(workspace_id))
             ui_status = "passed" if int(load.get("failed", 0)) == 0 else "failed"
             return RunResponse(ui_status=ui_status, payload=load)
 
         if req.mode == "security":
             assert sec is not None
-            perfeto.save_run_and_report(sec, "security")
+            perfeto.save_run_and_report(sec, "security", workspace_id, workspaces.get_reports_dir(workspace_id))
             weak = int(sec.get("weak_or_missing", 0))
             ui_status = "passed" if weak == 0 else "warning"
             return RunResponse(ui_status=ui_status, payload=sec)
@@ -245,7 +376,7 @@ def run_tests(req: RunRequest, _: str = Depends(get_current_user)) -> RunRespons
             ui_status = "passed"
 
         # save combined suite-like report
-        perfeto.save_run_and_report(combined, "suite")
+        perfeto.save_run_and_report(combined, "suite", workspace_id, workspaces.get_reports_dir(workspace_id))
         return RunResponse(ui_status=ui_status, payload=combined)
 
     except SystemExit as e:
@@ -254,18 +385,27 @@ def run_tests(req: RunRequest, _: str = Depends(get_current_user)) -> RunRespons
 
 
 @app.get("/api/collections", response_model=List[CollectionSummary])
-def list_collections(_: str = Depends(get_current_user)) -> List[CollectionSummary]:
-    """Return grouped collection requests based on the imported Postman collection."""
-    try:
-        reqs, _env = perfeto.load_project_collection_env()
-    except SystemExit as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+def list_collections(
+    workspace_id: Optional[str] = None,
+    email: str = Depends(get_current_user),
+) -> List[CollectionSummary]:
+    """Return grouped collection requests. Empty list when workspace has no collection file (no 404)."""
+    wid = resolve_workspace_for_user(workspace_id, email)
+    data = _load_collection_json_optional(wid)
+    if not data:
+        return []
 
+    requests_list = data.get("requests") or []
     grouped: Dict[str, List[RequestSummary]] = {}
-    for r in reqs:
-        group = (r.name_path.split("/", 1)[0] or "Default").strip()
+    for r in requests_list:
+        np = (r.get("name_path") or "").strip()
+        # Treat name_path with no "/" as belonging to group "Default" (avoid showing request names as collection names)
+        if "/" in np:
+            group = (np.split("/", 1)[0] or "Default").strip()
+        else:
+            group = "Default"
         grouped.setdefault(group, []).append(
-            RequestSummary(name_path=r.name_path, method=r.method, url=r.url)
+            RequestSummary(name_path=np, method=r.get("method") or "GET", url=r.get("url") or "")
         )
 
     out: List[CollectionSummary] = []
@@ -275,18 +415,22 @@ def list_collections(_: str = Depends(get_current_user)) -> List[CollectionSumma
 
 
 @app.get("/api/reports", response_model=List[ReportSummary])
-def list_reports(_: str = Depends(get_current_user)) -> List[ReportSummary]:
-    """List historical reports from the reports directory."""
+def list_reports(
+    workspace_id: Optional[str] = None,
+    email: str = Depends(get_current_user),
+) -> List[ReportSummary]:
+    """List historical reports from the workspace reports directory."""
+    wid = resolve_workspace_for_user(workspace_id, email)
+    reports_dir = workspaces.get_reports_dir(wid)
     summaries: List[ReportSummary] = []
-    import os
 
-    if not os.path.isdir(perfeto.REPORTS_DIR):
+    if not os.path.isdir(reports_dir):
         return []
 
-    for fname in sorted(os.listdir(perfeto.REPORTS_DIR)):
+    for fname in sorted(os.listdir(reports_dir)):
         if not fname.endswith(".json"):
             continue
-        path = os.path.join(perfeto.REPORTS_DIR, fname)
+        path = os.path.join(reports_dir, fname)
         try:
             data = perfeto.read_json(path)
         except Exception:
@@ -304,6 +448,16 @@ def list_reports(_: str = Depends(get_current_user)) -> List[ReportSummary]:
                     first = results[0]
                     name_path = str(first.get("name_path") or "")
                     primary_collection = name_path.split("/", 1)[0] if name_path else None
+            elif r_type == "load":
+                by_request = data.get("by_request") or {}
+                if by_request:
+                    first_key = next(iter(by_request.keys()), "")
+                    primary_collection = first_key.split("/", 1)[0] if first_key else None
+            elif r_type == "security":
+                findings = data.get("findings") or []
+                if findings:
+                    name_path = str(findings[0].get("name_path") or "")
+                    primary_collection = name_path.split("/", 1)[0] if name_path else None
             elif r_type == "suite":
                 api = data.get("api") or {}
                 results = api.get("results") or []
@@ -314,6 +468,34 @@ def list_reports(_: str = Depends(get_current_user)) -> List[ReportSummary]:
         except Exception:
             primary_collection = None
 
+        status_val: Optional[str] = None
+        try:
+            if r_type == "functional":
+                failed = int(data.get("failed", 0))
+                status_val = "passed" if failed == 0 else "failed"
+            elif r_type == "load":
+                failed = int(data.get("failed", 0))
+                status_val = "passed" if failed == 0 else "failed"
+            elif r_type == "security":
+                weak = int(data.get("weak_or_missing", 0))
+                status_val = "passed" if weak == 0 else "warning"
+            elif r_type == "suite":
+                failed_total = 0
+                weak_total = 0
+                for key in ("api", "load"):
+                    part = data.get(key) or {}
+                    failed_total += int(part.get("failed", 0))
+                sec = data.get("security") or {}
+                weak_total = int(sec.get("weak_or_missing", 0))
+                if failed_total > 0:
+                    status_val = "failed"
+                elif weak_total > 0:
+                    status_val = "warning"
+                else:
+                    status_val = "passed"
+        except Exception:
+            status_val = None
+
         summaries.append(
             ReportSummary(
                 id=fname.rsplit(".", 1)[0],
@@ -322,6 +504,7 @@ def list_reports(_: str = Depends(get_current_user)) -> List[ReportSummary]:
                 started_at=started,
                 finished_at=finished,
                 primary_collection=primary_collection,
+                status=status_val,
             )
         )
 
@@ -331,12 +514,21 @@ def list_reports(_: str = Depends(get_current_user)) -> List[ReportSummary]:
 
 
 @app.get("/api/reports/{report_id}")
-def get_report(report_id: str, _: str = Depends(get_current_user)) -> Dict[str, Any]:
+def get_report(
+    report_id: str,
+    workspace_id: Optional[str] = None,
+    email: str = Depends(get_current_user),
+) -> Dict[str, Any]:
     """Return full JSON contents of a single report by id (basename without .json)."""
-    import os
-
+    validate_report_id(report_id)
+    wid = resolve_workspace_for_user(workspace_id, email)
+    reports_dir = workspaces.get_reports_dir(wid)
+    reports_dir_abs = os.path.abspath(os.path.realpath(reports_dir))
     filename = f"{report_id}.json"
-    path = os.path.join(perfeto.REPORTS_DIR, filename)
+    path = os.path.join(reports_dir_abs, filename)
+    path = os.path.normpath(path)
+    if not path.startswith(reports_dir_abs):
+        raise HTTPException(status_code=400, detail="Invalid report id")
     if not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="Report not found")
     try:
@@ -351,10 +543,18 @@ class ImportResponse(BaseModel):
     collections: List[str]
 
 
+class RenameGroupRequest(BaseModel):
+    name: str  # new name
+
+
 @app.post("/api/import-postman", response_model=ImportResponse)
-async def import_postman(file: UploadFile = File(...), _: str = Depends(get_current_user)) -> ImportResponse:
+async def import_postman(
+    file: UploadFile = File(...),
+    workspace_id: Optional[str] = None,
+    email: str = Depends(get_current_user),
+) -> ImportResponse:
     """
-    Import a Postman collection JSON file and persist it into Perfeto's .perfeto/collection.json.
+    Import a Postman collection JSON file and persist it into the workspace's collection.
     """
     try:
         raw = await file.read()
@@ -362,10 +562,14 @@ async def import_postman(file: UploadFile = File(...), _: str = Depends(get_curr
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}") from e
 
+    wid = resolve_workspace_for_user(workspace_id, email)
+    coll_file = workspaces.get_collection_file(wid)
+    os.makedirs(os.path.dirname(coll_file), exist_ok=True)
+
     try:
         reqs = perfeto.parse_postman_collection(data)
         perfeto.write_json(
-            perfeto.COLLECTION_FILE,
+            coll_file,
             {"imported_at": perfeto.now_iso(), "requests": [dataclasses.asdict(r) for r in reqs]},
         )
     except SystemExit as e:
@@ -380,6 +584,230 @@ async def import_postman(file: UploadFile = File(...), _: str = Depends(get_curr
         groups[name] = True
 
     return ImportResponse(count=len(reqs), collections=sorted(groups.keys()))
+
+
+def _load_collection_json(workspace_id: str) -> Dict[str, Any]:
+    """Load workspace collection JSON; raise HTTPException if missing or invalid."""
+    import os
+
+    coll_file = workspaces.get_collection_file(workspace_id)
+    if not os.path.isfile(coll_file):
+        raise HTTPException(status_code=404, detail="No collection in this workspace")
+    try:
+        return perfeto.read_json(coll_file)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to read collection: {e}") from e
+
+
+def _load_collection_json_optional(workspace_id: str) -> Optional[Dict[str, Any]]:
+    """Load workspace collection JSON if present; return None when file is missing (no 404)."""
+    import os
+
+    coll_file = workspaces.get_collection_file(workspace_id)
+    if not os.path.isfile(coll_file):
+        return None
+    try:
+        return perfeto.read_json(coll_file)
+    except Exception:
+        return None
+
+
+@app.patch("/api/collections/groups/{group_name}")
+def rename_collection_group(
+    group_name: str,
+    body: RenameGroupRequest,
+    workspace_id: Optional[str] = None,
+    email: str = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Rename a collection group (first segment of name_path) for all requests in that group."""
+    validate_safe_name(group_name, "group_name")
+    wid = resolve_workspace_for_user(workspace_id, email)
+    data = _load_collection_json(wid)
+    requests = data.get("requests") or []
+    new_name = (body.name or "").strip()
+    if not new_name:
+        raise HTTPException(status_code=400, detail="New name is required")
+    validate_safe_name(new_name, "name")
+
+    updated = 0
+    for r in requests:
+        np = (r.get("name_path") or "").strip()
+        if np == group_name or np.startswith(group_name + "/"):
+            r["name_path"] = new_name + np[len(group_name) :] if np.startswith(group_name + "/") else new_name
+            updated += 1
+
+    if updated == 0:
+        raise HTTPException(status_code=404, detail=f"Group not found: {group_name}")
+
+    try:
+        perfeto.write_json(workspaces.get_collection_file(wid), data)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to save collection: {e}") from e
+    return {"renamed": group_name, "to": new_name, "updated_requests": updated}
+
+
+@app.delete("/api/collections/groups/{group_name}")
+def delete_collection_group(
+    group_name: str,
+    workspace_id: Optional[str] = None,
+    email: str = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Remove all requests belonging to the given collection group."""
+    validate_safe_name(group_name, "group_name")
+    wid = resolve_workspace_for_user(workspace_id, email)
+    data = _load_collection_json(wid)
+    requests = data.get("requests") or []
+    prefix = group_name + "/"
+    kept = [r for r in requests if (r.get("name_path") or "") != group_name and not (r.get("name_path") or "").startswith(prefix)]
+    removed = len(requests) - len(kept)
+    if removed == 0:
+        raise HTTPException(status_code=404, detail=f"Group not found: {group_name}")
+
+    data["requests"] = kept
+    try:
+        perfeto.write_json(workspaces.get_collection_file(wid), data)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to save collection: {e}") from e
+    return {"deleted": group_name, "removed_requests": removed}
+
+
+# --------------- Request CRUD (single API in collection) ---------------
+
+@app.get("/api/collections/request", response_model=RequestDetail)
+def get_request(
+    name_path: str,
+    workspace_id: Optional[str] = None,
+    email: str = Depends(get_current_user),
+) -> RequestDetail:
+    """Get a single request by name_path for editing."""
+    import urllib.parse
+
+    validate_safe_name(name_path, "name_path")
+    wid = resolve_workspace_for_user(workspace_id, email)
+    data = _load_collection_json(wid)
+    requests_list = data.get("requests") or []
+    decoded = urllib.parse.unquote(name_path)
+    for r in requests_list:
+        if (r.get("name_path") or "") == decoded:
+            return RequestDetail(
+                name_path=r.get("name_path") or "",
+                method=r.get("method") or "GET",
+                url=r.get("url") or "",
+                headers=dict(r.get("headers") or {}),
+                body=r.get("body"),
+            )
+    raise HTTPException(status_code=404, detail="Request not found")
+
+
+@app.post("/api/collections/requests", response_model=RequestDetail)
+def create_request(
+    body: CreateRequestRequest,
+    workspace_id: Optional[str] = None,
+    email: str = Depends(get_current_user),
+) -> RequestDetail:
+    """Add a new API request to a collection group."""
+    wid = resolve_workspace_for_user(workspace_id, email)
+    data = _load_collection_json(wid)
+    requests_list = data.get("requests") or []
+    group = (body.group_name or "").strip()
+    name = (body.name or "Request").strip() or "Request"
+    if not group:
+        raise HTTPException(status_code=400, detail="group_name is required")
+    validate_safe_name(group, "group_name")
+    validate_safe_name(name, "name")
+    name_path = f"{group}/{name}"
+    # avoid duplicate name_path
+    if any((r.get("name_path") or "") == name_path for r in requests_list):
+        raise HTTPException(status_code=409, detail=f"Request already exists: {name_path}")
+
+    method = (body.method or "GET").upper()
+    if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+        method = "GET"
+    new_req: Dict[str, Any] = {
+        "name_path": name_path,
+        "method": method,
+        "url": (body.url or "").strip(),
+        "headers": dict(body.headers) if body.headers else {},
+        "body": body.body if body.body else None,
+    }
+    requests_list.append(new_req)
+    data["requests"] = requests_list
+    try:
+        perfeto.write_json(workspaces.get_collection_file(wid), data)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to save collection: {e}") from e
+    return RequestDetail(
+        name_path=new_req["name_path"],
+        method=new_req["method"],
+        url=new_req["url"],
+        headers=new_req["headers"],
+        body=new_req.get("body"),
+    )
+
+
+@app.patch("/api/collections/requests", response_model=RequestDetail)
+def update_request(
+    body: UpdateRequestRequest,
+    workspace_id: Optional[str] = None,
+    email: str = Depends(get_current_user),
+) -> RequestDetail:
+    """Update an existing request by name_path."""
+    wid = resolve_workspace_for_user(workspace_id, email)
+    data = _load_collection_json(wid)
+    requests_list = data.get("requests") or []
+    name_path = (body.name_path or "").strip()
+    if not name_path:
+        raise HTTPException(status_code=400, detail="name_path is required")
+    validate_safe_name(name_path, "name_path")
+
+    for r in requests_list:
+        if (r.get("name_path") or "") == name_path:
+            if body.method is not None:
+                m = (body.method or "GET").upper()
+                r["method"] = m if m in ("GET", "POST", "PUT", "PATCH", "DELETE") else r.get("method", "GET")
+            if body.url is not None:
+                r["url"] = body.url
+            if body.headers is not None:
+                r["headers"] = dict(body.headers)
+            if body.body is not None:
+                r["body"] = body.body
+            try:
+                perfeto.write_json(workspaces.get_collection_file(wid), data)
+            except Exception as e:
+                raise HTTPException(status_code=500, detail=f"Failed to save collection: {e}") from e
+            return RequestDetail(
+                name_path=r.get("name_path") or "",
+                method=r.get("method") or "GET",
+                url=r.get("url") or "",
+                headers=dict(r.get("headers") or {}),
+                body=r.get("body"),
+            )
+    raise HTTPException(status_code=404, detail="Request not found")
+
+
+@app.delete("/api/collections/requests")
+def delete_request(
+    name_path: str,
+    workspace_id: Optional[str] = None,
+    email: str = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Remove a single request by name_path."""
+    import urllib.parse
+
+    validate_safe_name(name_path, "name_path")
+    wid = resolve_workspace_for_user(workspace_id, email)
+    data = _load_collection_json(wid)
+    requests_list = data.get("requests") or []
+    decoded = urllib.parse.unquote(name_path)
+    kept = [r for r in requests_list if (r.get("name_path") or "") != decoded]
+    if len(kept) == len(requests_list):
+        raise HTTPException(status_code=404, detail="Request not found")
+    data["requests"] = kept
+    try:
+        perfeto.write_json(workspaces.get_collection_file(wid), data)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to save collection: {e}") from e
+    return {"deleted": decoded}
 
 
 

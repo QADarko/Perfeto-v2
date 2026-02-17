@@ -1,4 +1,16 @@
 /**
+ * Format duration in milliseconds for display (compact).
+ */
+export function formatDurationMs(ms: number): string {
+  if (typeof ms !== 'number' || Number.isNaN(ms) || ms < 0) return '—';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
+  const m = Math.floor(ms / 60_000);
+  const s = Math.round((ms % 60_000) / 1000);
+  return s ? `${m} m ${s} s` : `${m} m`;
+}
+
+/**
  * Format ISO duration range for display (compact).
  */
 export function formatDuration(startedAt?: string | null, finishedAt?: string | null): string {
@@ -7,11 +19,7 @@ export function formatDuration(startedAt?: string | null, finishedAt?: string | 
     const start = new Date(startedAt).getTime();
     const end = new Date(finishedAt).getTime();
     const ms = Math.max(0, end - start);
-    if (ms < 1000) return `${ms} ms`;
-    if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
-    const m = Math.floor(ms / 60_000);
-    const s = Math.round((ms % 60_000) / 1000);
-    return s ? `${m} m ${s} s` : `${m} m`;
+    return formatDurationMs(ms);
   } catch {
     return '—';
   }

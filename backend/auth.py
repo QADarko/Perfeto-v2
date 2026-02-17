@@ -19,8 +19,16 @@ import perfeto
 # -----------------------------------------------------------------------------
 # Config (use env in production)
 # -----------------------------------------------------------------------------
-SECRET_KEY = os.environ.get("PERFETO_SECRET_KEY") or "change-me-in-production-use-env"
+_DEFAULT_SECRET = "change-me-in-production-use-env"
+SECRET_KEY = os.environ.get("PERFETO_SECRET_KEY") or _DEFAULT_SECRET
 ALGORITHM = "HS256"
+
+# Fail-fast in production if secret is still default (secure-by-default)
+if os.environ.get("PERFETO_ENV") == "production" and SECRET_KEY == _DEFAULT_SECRET:
+    raise RuntimeError(
+        "PERFETO_SECRET_KEY must be set when PERFETO_ENV=production. "
+        "Refusing to start with default secret."
+    )
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 # Rate limit: max attempts per window per identifier (IP + email for login)
 RATE_LIMIT_WINDOW_S = 900  # 15 min

@@ -1,11 +1,19 @@
 import React, { createContext, useContext } from 'react';
 import type { CollectionSummary } from '../components/layout/WorkspaceSidebar';
 
+export type WorkspaceItem = { id: string; name: string };
+
 interface WorkspaceContextValue {
   selectedCollection: string | null;
   collections: CollectionSummary[];
   setSelectedCollection: (name: string | null) => void;
   refreshCollections: () => Promise<void>;
+  currentWorkspace: WorkspaceItem | null;
+  workspaces: WorkspaceItem[];
+  setCurrentWorkspace: (w: WorkspaceItem | null) => void;
+  refreshWorkspaces: () => Promise<void>;
+  currentEnvironment: string;
+  setCurrentEnvironment: (env: string) => void;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);

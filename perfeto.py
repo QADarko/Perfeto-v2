@@ -39,6 +39,22 @@ ENV_FILE = os.path.join(PERFETO_DIR, "env.json")
 LAST_RUN_FILE = os.path.join(PERFETO_DIR, "last_run.json")
 LAST_REPORT_FILE = os.path.join(PERFETO_DIR, "last_report.html")
 REPORTS_DIR = "reports"
+WORKSPACES_DIR = os.path.join(PERFETO_DIR, "workspaces")
+
+
+def get_workspace_paths(workspace_id: Optional[str] = None, environment: Optional[str] = None) -> Tuple[str, str, str]:
+    """Return (collection_file, env_file, reports_dir). environment: e.g. PROD -> env_PROD.json, None -> env.json."""
+    if not workspace_id or workspace_id == "default":
+        if environment:
+            return (COLLECTION_FILE, os.path.join(PERFETO_DIR, f"env_{environment}.json"), REPORTS_DIR)
+        return (COLLECTION_FILE, ENV_FILE, REPORTS_DIR)
+    base = os.path.join(WORKSPACES_DIR, workspace_id)
+    env_name = f"env_{environment}.json" if environment else "env.json"
+    return (
+        os.path.join(base, "collection.json"),
+        os.path.join(base, env_name),
+        os.path.join(base, "reports"),
+    )
 
 LAST_API_FILE = os.path.join(PERFETO_DIR, "last_api.json")
 LAST_LOAD_FILE = os.path.join(PERFETO_DIR, "last_load.json")
@@ -106,8 +122,18 @@ def ts_for_filename() -> str: # pyright: ignore[reportRedeclaration]
     return dt.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
 
-def save_run_and_report(run_data: Dict[str, Any], prefix: str) -> Tuple[str, str]: # pyright: ignore[reportRedeclaration]
-    os.makedirs(REPORTS_DIR, exist_ok=True)
+def save_run_and_report(
+    run_data: Dict[str, Any],
+    prefix: str,
+    workspace_id: Optional[str] = None,
+    reports_dir_abs: Optional[str] = None,
+) -> Tuple[str, str]:  # pyright: ignore[reportRedeclaration]
+    """Save run JSON and HTML report. Use reports_dir_abs when called from backend so save/load use same path."""
+    if reports_dir_abs is not None:
+        reports_dir = reports_dir_abs
+    else:
+        _coll, _env, reports_dir = get_workspace_paths(workspace_id)
+    os.makedirs(reports_dir, exist_ok=True)
     stamp = ts_for_filename()
     # sanitize prefix to produce a safe filename on all platforms
     def _sanitize(s: str) -> str:
@@ -117,8 +143,8 @@ def save_run_and_report(run_data: Dict[str, Any], prefix: str) -> Tuple[str, str
         s = re.sub(r'[\x00-\x1f]', '_', s)
         return s.rstrip(' .')
     base = f"{_sanitize(prefix)}_{stamp}"
-    json_path = os.path.join(REPORTS_DIR, base + ".json")
-    html_path = os.path.join(REPORTS_DIR, base + ".html")
+    json_path = os.path.join(reports_dir, base + ".json")
+    html_path = os.path.join(reports_dir, base + ".html")
 
     write_json(json_path, run_data)
     html = generate_report(run_data)
@@ -343,7 +369,7 @@ def http_request(method: str, url: str, headers: Dict[str, str], body: Optional[
             for k, v in e.headers.items():
                 if k is None:
                     continue
-        resp_headers[str(k).lower()] = str(v)
+                resp_headers[str(k).lower()] = str(v)
         return HttpResult(ok=False, status=getattr(e, "code", None), elapsed_ms=elapsed_ms, headers=resp_headers, body_text=text, error=f"HTTPError: {e}")
     except Exception as e:
         elapsed_ms = int((time.perf_counter() - start) * 1000)
@@ -509,12 +535,15 @@ def run_assertions(result: HttpResult, assertions: List[Assertion]) -> Tuple[boo
 # Runner
 # -----------------------------
 
-def load_project_collection_env() -> Tuple[List[RequestDef], Dict[str, Any]]:
+def load_project_collection_env(workspace_id: Optional[str] = None, environment: Optional[str] = None) -> Tuple[List[RequestDef], Dict[str, Any]]:
     ensure_project()
-    if not os.path.isfile(COLLECTION_FILE):
+    coll_file, env_file, _ = get_workspace_paths(workspace_id, environment)
+    if not os.path.isfile(coll_file):
         die("No collection imported. Run: python perfeto.py import-postman <collection.json> --env <env.json>")
-    coll = read_json(COLLECTION_FILE)
-    env = flatten_env(read_json(ENV_FILE)) if os.path.isfile(ENV_FILE) else {}
+    coll = read_json(coll_file)
+    if not os.path.isfile(env_file) and environment:
+        _, env_file, _ = get_workspace_paths(workspace_id, None)
+    env = flatten_env(read_json(env_file)) if os.path.isfile(env_file) else {}
     reqs = [RequestDef(**r) for r in coll["requests"]]
     return reqs, env
 
@@ -591,7 +620,7 @@ def run_functional(reqs: List[RequestDef], env: Dict[str, Any], timeout_s: int) 
         })
 
     finished = now_iso()
-
+    latencies = [r["elapsed_ms"] for r in results if isinstance(r.get("elapsed_ms"), (int, float))]
     return {
         "type": "functional",
         "started_at": started,
@@ -600,6 +629,9 @@ def run_functional(reqs: List[RequestDef], env: Dict[str, Any], timeout_s: int) 
         "passed": sum(1 for x in results if x["ok"]),
         "failed": sum(1 for x in results if not x["ok"]),
         "results": results,
+        "avg_ms": int(sum(latencies) / len(latencies)) if latencies else None,
+        "p95_ms": percentile([int(x) for x in latencies], 0.95) if latencies else None,
+        "p99_ms": percentile([int(x) for x in latencies], 0.99) if latencies else None,
     }
 
 
@@ -659,18 +691,22 @@ def run_load(reqs: List[RequestDef], env: Dict[str, Any], timeout_s: int, vus: i
     ok_count = sum(1 for s in all_samples if s.get("ok"))
     fail_count = len(all_samples) - ok_count
 
+    n_samples = len(all_samples)
     summary = {
         "type": "load",
         "started_at": started_at,
         "finished_at": now_iso(),
         "vus": vus,
         "duration_s": duration_s,
-        "samples": len(all_samples),
+        "samples": n_samples,
         "ok": ok_count,
         "failed": fail_count,
         "avg_ms": int(sum(latencies) / len(latencies)) if latencies else None,
+        "p50_ms": percentile(latencies, 0.50),
         "p95_ms": percentile(latencies, 0.95),
         "p99_ms": percentile(latencies, 0.99),
+        "rps": round(n_samples / duration_s, 2) if duration_s else None,
+        "error_rate_pct": round(100.0 * fail_count / n_samples, 2) if n_samples else None,
         "by_request": {},
         "results": all_samples[:2000],  # cap stored samples to keep file small
         "truncated": len(all_samples) > 2000,
@@ -690,6 +726,7 @@ def run_load(reqs: List[RequestDef], env: Dict[str, Any], timeout_s: int, vus: i
         by_req[k] = {
             "samples": len(vals2),
             "avg_ms": int(sum(vals2) / len(vals2)) if vals2 else None,
+            "p50_ms": percentile(vals2, 0.50),
             "p95_ms": percentile(vals2, 0.95),
             "failed": per_fail.get(k, 0),
         }
@@ -1058,46 +1095,44 @@ def generate_report(data: Dict[str, Any]) -> str:
   <style>
     :root {{
       --bg: #0b1220;
-      --panel: #0f1a2f;
-      --panel2: #111f36;
+      --panel: #111827;
+      --panel2: #1f2937;
       --text: #e6e9ef;
       --muted: #a8b0c0;
-      --border: rgba(255,255,255,0.08);
+      --border: #1F2937;
       --shadow: 0 10px 30px rgba(0,0,0,0.35);
 
       --ok: #34d399;
       --bad: #f87171;
       --warn: #fbbf24;
 
-      --accent: #60a5fa;
-      --accent2: #38bdf8;
+      --accent: #1E4FD6;
+      --accent2: #2563eb;
       --tableRow: rgba(255,255,255,0.03);
     }}
 
     [data-theme="light"] {{
       --bg: #f7f8fb;
       --panel: #ffffff;
-      --panel2: #ffffff;
+      --panel2: #f9fafb;
       --text: #101828;
       --muted: #667085;
-      --border: rgba(16,24,40,0.08);
+      --border: #e5e7eb;
       --shadow: 0 12px 28px rgba(16,24,40,0.10);
 
       --ok: #059669;
       --bad: #dc2626;
       --warn: #d97706;
 
-      --accent: #2563eb;
-      --accent2: #0ea5e9;
+      --accent: #1E4FD6;
+      --accent2: #2563eb;
       --tableRow: rgba(16,24,40,0.03);
     }}
 
     body {{
       margin: 0;
       font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial, "Noto Sans", "Apple Color Emoji", "Segoe UI Emoji";
-      background: radial-gradient(1200px 600px at 20% 0%, rgba(56,189,248,0.12), transparent 55%),
-                  radial-gradient(900px 500px at 80% 10%, rgba(96,165,250,0.10), transparent 60%),
-                  var(--bg);
+      background: var(--bg);
       color: var(--text);
     }}
 
@@ -1112,9 +1147,9 @@ def generate_report(data: Dict[str, Any]) -> str:
       align-items: center;
       justify-content: space-between;
       gap: 16px;
-      background: linear-gradient(180deg, rgba(255,255,255,0.04), transparent 60%);
+      background: var(--panel);
       border: 1px solid var(--border);
-      border-radius: 18px;
+      border-radius: 16px;
       padding: 16px 16px;
       box-shadow: var(--shadow);
     }}
@@ -1211,7 +1246,7 @@ def generate_report(data: Dict[str, Any]) -> str:
     .card {{
       grid-column: span 3;
       border: 1px solid var(--border);
-      background: linear-gradient(180deg, rgba(255,255,255,0.05), rgba(255,255,255,0.02));
+      background: var(--panel);
       border-radius: 16px;
       padding: 14px 14px;
       box-shadow: var(--shadow);
@@ -1239,7 +1274,7 @@ def generate_report(data: Dict[str, Any]) -> str:
     .charts {{
       border: 1px solid var(--border);
       background: var(--panel);
-      border-radius: 18px;
+      border-radius: 16px;
       padding: 14px;
       box-shadow: var(--shadow);
     }}
@@ -1256,6 +1291,7 @@ def generate_report(data: Dict[str, Any]) -> str:
       background: var(--panel2);
       border-radius: 16px;
       padding: 12px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.15);
     }}
 
     .chart-title {{
@@ -1270,7 +1306,7 @@ def generate_report(data: Dict[str, Any]) -> str:
       border-collapse: collapse;
       border: 1px solid var(--border);
       background: var(--panel);
-      border-radius: 18px;
+      border-radius: 16px;
       overflow: hidden;
       box-shadow: var(--shadow);
     }}
