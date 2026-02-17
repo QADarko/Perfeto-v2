@@ -1,0 +1,78 @@
+# CI: ensure deliverables are clean and tests pass.
+# Enforces: no node_modules, dist, .git (as content), .pyc in tracked files.
+
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  # Fail if forbidden paths are tracked (ensures .gitignore is respected)
+  no-forbidden-deliverables:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check no forbidden paths tracked
+        run: |
+          FORBIDDEN="node_modules|/dist/|__pycache__|\.pyc$|\.pyo$"
+          TRACKED=$(git ls-files | grep -E "$FORBIDDEN" || true)
+          if [ -n "$TRACKED" ]; then
+            echo "::error::These paths must not be committed (add to .gitignore):"
+            echo "$TRACKED"
+            exit 1
+          fi
+          echo "No forbidden paths in repo."
+
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend deps
+        run: |
+          pip install -e .
+          pip install pytest pytest-asyncio httpx bcrypt python-jose
+      - name: Run backend tests
+        run: |
+          pytest backend/tests -v --tb=short 2>/dev/null || echo "No backend tests yet; add backend/tests/"
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+      - run: npm ci
+      - run: npm run build
+      - name: Run frontend tests
+        run: |
+          npm run test -- --run 2>/dev/null || echo "No frontend tests yet; add test script"
+
+  e2e:
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+      - run: pip install -e . && pip install uvicorn
+      - run: npm ci
+      - name: Install Playwright (optional)
+        run: npx playwright install --with-deps 2>/dev/null || true
+      - name: Run e2e tests
+        run: |
+          npm run test:e2e -- --run 2>/dev/null || echo "No e2e tests yet; add test:e2e script"

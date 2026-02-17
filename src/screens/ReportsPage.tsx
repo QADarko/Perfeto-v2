@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { API_BASE_URL, useAuthenticatedFetch } from '../context/AuthContext';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { useToast } from '../context/ToastContext';
 import { Card } from '../components/ui/Card';
 import { KpiCard } from '../components/ui/KpiCard';
 import { Table } from '../components/ui/Table';
@@ -9,6 +10,9 @@ import { Button } from '../components/ui/Button';
 import { PieChart } from '../components/ui/PieChart';
 import { BarChart } from '../components/ui/BarChart';
 import { formatDuration, formatDateTimeUTC } from '../utils/reportFormat';
+import type { FunctionalRunPayload, LoadRunPayload, SecurityRunPayload, SuiteRunPayload } from '../types/api';
+
+type ReportDetails = FunctionalRunPayload | LoadRunPayload | SecurityRunPayload | SuiteRunPayload;
 
 const SEC_HEADERS = [
   'strict-transport-security',
@@ -33,15 +37,20 @@ export const ReportsPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const [reports, setReports] = useState<ReportSummary[]>([]);
   const [selected, setSelected] = useState<ReportSummary | null>(null);
-  const [details, setDetails] = useState<any | null>(null);
+  const [details, setDetails] = useState<ReportDetails | null>(null);
   const [filterType, setFilterType] = useState<string>('all');
   const [error, setError] = useState<string | null>(null);
+  const [loadingList, setLoadingList] = useState(true);
+  const [loadingDetails, setLoadingDetails] = useState(false);
   const authFetch = useAuthenticatedFetch();
+  const { addToast } = useToast();
   const selectedIdRef = useRef<string | null>(null);
   const workspaceId = currentWorkspace?.id ?? 'default';
 
   useEffect(() => {
     const load = async () => {
+      setLoadingList(true);
+      setError(null);
       try {
         const url = `${API_BASE_URL}/api/reports?workspace_id=${encodeURIComponent(workspaceId)}`;
         const res = await authFetch(url);
@@ -57,6 +66,8 @@ export const ReportsPage: React.FC = () => {
         setSelected(preferred ?? list[0] ?? null);
       } catch (e: any) {
         setError(e?.message || 'Network error while loading reports.');
+      } finally {
+        setLoadingList(false);
       }
     };
     load();
@@ -75,16 +86,19 @@ export const ReportsPage: React.FC = () => {
     }
     const reportId = selected.id;
     selectedIdRef.current = reportId;
-    setDetails(null); // clear so we don't show previous report's content (avoids double pie when switching)
+    setDetails(null);
+    setLoadingDetails(true);
     const loadDetails = async () => {
       try {
         const url = `${API_BASE_URL}/api/reports/${reportId}?workspace_id=${encodeURIComponent(workspaceId)}`;
         const res = await authFetch(url);
         const json = await res.json().catch(() => null);
         if (!res.ok || json == null) return;
-        if (selectedIdRef.current === reportId) setDetails(json);
+        if (selectedIdRef.current === reportId) setDetails(json as ReportDetails);
       } catch {
         // ignore
+      } finally {
+        if (selectedIdRef.current === reportId) setLoadingDetails(false);
       }
     };
     loadDetails();
@@ -99,13 +113,14 @@ export const ReportsPage: React.FC = () => {
     a.download = `${selected.filename.replace(/\.json$/i, '')}_export.json`;
     a.click();
     URL.revokeObjectURL(url);
+    addToast('Report exported', 'success');
   };
 
   const exportPrint = () => {
     window.print();
   };
 
-  const renderFunctionalBlock = (d: any, opts?: { barColor?: string }) => {
+  const renderFunctionalBlock = (d: FunctionalRunPayload, opts?: { barColor?: string }) => {
     const results = d.results || [];
     const barItems = results
       .map((r: any) => ({ label: (r.name_path || '').split('/').pop() || r.name_path || '—', value: Number(r.elapsed_ms) || 0 }))
@@ -141,7 +156,7 @@ export const ReportsPage: React.FC = () => {
           </thead>
           <tbody>
             {results.map((r: any, idx: number) => (
-              <tr key={idx}>
+              <tr key={`${r.name_path ?? ''}-${idx}`}>
                 <td>{r.name_path}</td>
                 <td>{r.method}</td>
                 <td>{r.status}</td>
@@ -161,7 +176,7 @@ export const ReportsPage: React.FC = () => {
     );
   };
 
-  const renderLoadBlock = (d: any, opts?: { barColor?: string }) => {
+  const renderLoadBlock = (d: LoadRunPayload, opts?: { barColor?: string }) => {
     const byRequest = d.by_request || {};
     const rows = Object.entries(byRequest) as [string, any][];
     const barItems = rows.map(([name, stats]) => ({
@@ -215,7 +230,7 @@ export const ReportsPage: React.FC = () => {
     );
   };
 
-  const renderSecurityBlock = (d: any) => {
+  const renderSecurityBlock = (d: SecurityRunPayload) => {
     const findings = d.findings || [];
     const total = findings.length || 1;
     // Support both f.https (perfeto) and f.https_ok (legacy) per finding
@@ -261,7 +276,7 @@ export const ReportsPage: React.FC = () => {
               const isHttps = f.https === true || f.https_ok === true;
               const score = isHttps ? Math.max(0, 100 - missing.length * 15) : 0;
               return (
-                <tr key={idx}>
+                <tr key={`${f.name_path ?? ''}-${idx}`}>
                   <td>{f.name_path ?? '—'}</td>
                   <td>{isHttps ? '✅' : '❌'}</td>
                   <td>{score}%</td>
@@ -289,6 +304,9 @@ export const ReportsPage: React.FC = () => {
             <p style={{ fontSize: 'var(--font-size-small)', color: 'var(--color-error)', marginTop: 0 }}>
               {error}
             </p>
+          )}
+          {loadingList && (
+            <p style={{ fontSize: 'var(--font-size-small)', color: 'var(--color-text-muted)', marginTop: 0 }}>Loading reports…</p>
           )}
 
           <div style={{ display: 'flex', gap: 12, marginTop: 8, marginBottom: 12, flexWrap: 'wrap' }}>
@@ -341,7 +359,9 @@ export const ReportsPage: React.FC = () => {
           <h3 className="section-title" style={{ marginTop: 0 }}>
             Selected report
           </h3>
-          {selected ? (
+          {loadingDetails && selected ? (
+            <p style={{ fontSize: 'var(--font-size-small)', color: 'var(--color-text-muted)', margin: 0 }}>Loading report…</p>
+          ) : selected && details ? (
             <div key={selected.id} className="report-view">
               <div className="report-view__summary">
                 <span className="badge-pill">Type: {selected.type}</span>
@@ -349,7 +369,7 @@ export const ReportsPage: React.FC = () => {
                 <span className="badge-pill">Started: {formatDateTimeUTC(selected.started_at)}</span>
                 <span className="badge-pill">Finished: {formatDateTimeUTC(selected.finished_at)}</span>
                 {details && (
-                  <span className="no-print" style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
+                  <span className="no-print">
                     <Button type="button" variant="outline" size="small" onClick={exportJson}>
                       Export JSON
                     </Button>
@@ -405,11 +425,13 @@ export const ReportsPage: React.FC = () => {
                 </>
               )}
             </div>
-          ) : (
+          ) : selected && !details && !loadingDetails ? (
+            <p style={{ fontSize: 'var(--font-size-small)', color: 'var(--color-text-muted)', margin: 0 }}>Could not load report.</p>
+          ) : !selected ? (
             <p style={{ fontSize: 'var(--font-size-small)', color: 'var(--color-text-muted)', margin: 0 }}>
               Select a report from the history to see its summary.
             </p>
-          )}
+          ) : null}
         </Card>
       </section>
     </div>

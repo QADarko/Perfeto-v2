@@ -2,10 +2,12 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import { API_BASE_URL, useAuthenticatedFetch } from '../context/AuthContext';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { useToast } from '../context/ToastContext';
 import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { StatusPill } from '../components/ui/StatusPill';
 import type { RunResponse, RunPageState, RunMode } from '../types/api';
+import { isRunPayloadLoad, isRunPayloadSuite } from '../types/api';
 
 const RUN_MODES: RunMode[] = [
   'api',
@@ -65,6 +67,7 @@ export const RunPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<RunMode>(initialMode);
   const authFetch = useAuthenticatedFetch();
+  const { addToast } = useToast();
 
   const collectionOptions = useMemo(() => collections.map(c => c.name), [collections]);
   const showLoadOptions = MODES_INCLUDE_LOAD.includes(mode);
@@ -115,11 +118,14 @@ export const RunPage: React.FC = () => {
         setLastResult(null);
       } else {
         setLastResult(raw as RunResponse);
+        const status = (raw as RunResponse).ui_status;
+        addToast(status === 'passed' ? 'Run completed successfully' : status === 'warning' ? 'Run completed with warnings' : 'Run completed with failures', status === 'passed' ? 'success' : status === 'warning' ? 'info' : 'error');
       }
     } catch (e: unknown) {
       const message = e instanceof Error ? e.message : 'Network error.';
+      const isDev = (import.meta as any).env?.DEV;
       if (message === 'Failed to fetch' || message.toLowerCase().includes('fetch')) {
-        setError(`Backend unreachable at ${API_BASE_URL}. Start the server (e.g. npm run dev:backend) and click Retry.`);
+        setError(isDev ? `Backend unreachable at ${API_BASE_URL}. Start the server (e.g. npm run dev:backend) and click Retry.` : 'Service temporarily unavailable. Please try again.');
       } else if (message.toLowerCase().includes('auth') || message.includes('401')) {
         setError('Session expired. Sign in again.');
       } else {
@@ -307,6 +313,24 @@ export const RunPage: React.FC = () => {
                   {scope === 'single' ? `Single request (${requestUrl || 'URL'})` : `Collection: ${collectionName || '—'}`}
                 </span>
               </div>
+              {(() => {
+                const p = lastResult.payload;
+                const load = isRunPayloadLoad(p) ? p : isRunPayloadSuite(p) && p.load ? p.load : null;
+                if (load && (load.samples != null || load.rps != null)) {
+                  return (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(100px, 1fr))', gap: 12, marginBottom: 16 }}>
+                      {load.samples != null && <div style={{ padding: 10, background: 'var(--color-panel-secondary)', borderRadius: 8 }}><div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Samples</div><div style={{ fontWeight: 700 }}>{load.samples}</div></div>}
+                      {load.rps != null && <div style={{ padding: 10, background: 'var(--color-panel-secondary)', borderRadius: 8 }}><div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Throughput</div><div style={{ fontWeight: 700 }}>{load.rps} RPS</div></div>}
+                      {load.p50_ms != null && <div style={{ padding: 10, background: 'var(--color-panel-secondary)', borderRadius: 8 }}><div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>P50</div><div style={{ fontWeight: 700 }}>{load.p50_ms} ms</div></div>}
+                      {load.p95_ms != null && <div style={{ padding: 10, background: 'var(--color-panel-secondary)', borderRadius: 8 }}><div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>P95</div><div style={{ fontWeight: 700 }}>{load.p95_ms} ms</div></div>}
+                      {load.p99_ms != null && <div style={{ padding: 10, background: 'var(--color-panel-secondary)', borderRadius: 8 }}><div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>P99</div><div style={{ fontWeight: 700 }}>{load.p99_ms} ms</div></div>}
+                      {load.failed != null && <div style={{ padding: 10, background: 'var(--color-panel-secondary)', borderRadius: 8 }}><div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Errors</div><div style={{ fontWeight: 700 }}>{load.failed}</div></div>}
+                      {load.error_rate_pct != null && <div style={{ padding: 10, background: 'var(--color-panel-secondary)', borderRadius: 8 }}><div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Error %</div><div style={{ fontWeight: 700 }}>{load.error_rate_pct}%</div></div>}
+                    </div>
+                  );
+                }
+                return null;
+              })()}
               <pre
                 style={{
                   margin: 0,

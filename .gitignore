@@ -1,14 +1,14 @@
-# Dependencies
+# Dependencies (do not commit – enforce in CI)
 node_modules/
 
-# Build output
+# Build output (do not commit – enforce in CI)
 dist/
+build/
 
-# Local Perfeto data (users, collection, env, reports)
-.perfeto/
-reports/
+# Version control metadata (never ship in deliverables)
+# .git is the repo root; we do not ignore it, but CI verifies no sensitive paths are tracked
 
-# Python
+# Python bytecode (do not commit – enforce in CI)
 __pycache__/
 *.py[cod]
 *.pyo
@@ -18,6 +18,13 @@ __pycache__/
 .venv/
 venv/
 env/
+
+# Local Perfeto data (users, collection, env, reports)
+.perfeto/
+reports/
+*.db
+*.sqlite
+*.sqlite3
 
 # Environment and secrets
 .env

@@ -1,9 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 
-// Use 127.0.0.1 to avoid Windows localhost IPv6 hang; override with VITE_API_URL in .env
 const API_BASE = (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_API_URL) || 'http://127.0.0.1:8000';
 const TOKEN_KEY = 'perfeto_token';
-const AUTH_REQUEST_TIMEOUT_MS = 15000;
+const AUTH_REQUEST_TIMEOUT_MS = 30000; // 30s for login (backend may be cold-starting)
+// Hybrid auth: backend sets httpOnly cookie on login. We use credentials: 'include' for all API calls.
+// We still store token in localStorage as fallback so Bearer is sent when cookie is not present (e.g. cross-origin).
 
 function formatApiError(detail: string | Array<{ msg?: string; loc?: unknown[] }> | undefined): string {
   if (!detail) return 'Request failed';
@@ -23,9 +24,17 @@ async function fetchWithTimeout(url: string, options: RequestInit, ms: number): 
   } catch (e: unknown) {
     clearTimeout(id);
     if (e instanceof Error && e.name === 'AbortError') {
-      throw new Error('Server did not respond in time. Is the backend running? Start it with: npm run dev:backend');
+      const devHint =
+        typeof (import.meta as any).env?.DEV !== 'undefined' && (import.meta as any).env?.DEV
+          ? ` Backend should be at ${url.replace(/\/[^/]*$/, '')}. Run: npm run dev:backend`
+          : '';
+      throw new Error('Server did not respond in time.' + devHint);
     }
-    throw new Error('Cannot reach server. Start the backend with: npm run dev:backend');
+    const devHint =
+      typeof (import.meta as any).env?.DEV !== 'undefined' && (import.meta as any).env?.DEV
+        ? ` Backend should be at ${url.replace(/\/[^/]*$/, '')}. Run: npm run dev:backend`
+        : '';
+    throw new Error('Cannot reach server.' + devHint);
   }
 }
 
@@ -62,6 +71,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
           body: form.toString(),
+          credentials: 'include',
         },
         AUTH_REQUEST_TIMEOUT_MS
       );
@@ -84,7 +94,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     const token = data.access_token;
     if (!token || typeof token !== 'string') {
-      const msg = 'Invalid response from server (no token). Is the backend running on port 8000?';
+      const msg =
+      (import.meta as any).env?.DEV
+        ? 'Invalid response from server (no token). Is the backend running on port 8000?'
+        : 'Invalid response from server. Please try again.';
       setAuthError(msg);
       throw new Error(msg);
     }
@@ -101,6 +114,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email: email.trim(), password }),
+          credentials: 'include',
         },
         AUTH_REQUEST_TIMEOUT_MS
       );
@@ -125,9 +139,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthError(null);
   }, []);
 
-  const logout = useCallback(() => {
+  const logout = useCallback(async () => {
     setTokenState(null);
     setAuthError(null);
+    try {
+      await fetch(`${API_BASE}/api/logout`, { method: 'POST', credentials: 'include' });
+    } catch {
+      // ignore
+    }
   }, []);
 
   const clearError = useCallback(() => setAuthError(null), []);
@@ -156,24 +175,24 @@ export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
 }
 
-/** Fetch with Authorization header when token is present. */
+/** Fetch with credentials (cookies) and Bearer token fallback (localStorage). */
 export async function apiFetch(url: string, options: RequestInit = {}): Promise<Response> {
-  const token = localStorage.getItem(TOKEN_KEY);
   const headers = new Headers(options.headers);
+  const token = localStorage.getItem(TOKEN_KEY);
   if (token) headers.set('Authorization', `Bearer ${token}`);
-  return fetch(url, { ...options, headers });
+  return fetch(url, { ...options, headers, credentials: 'include' });
 }
 
 export const API_BASE_URL = API_BASE;
 
-/** Hook that returns a fetch function which redirects to login on 401. */
+/** Hook that returns a fetch function which redirects to login on 401 with session_expired param. */
 export function useAuthenticatedFetch(): (url: string, options?: RequestInit) => Promise<Response> {
   const { logout } = useAuth();
   return useCallback(async (url: string, options?: RequestInit) => {
     const res = await apiFetch(url, options ?? {});
     if (res.status === 401) {
       logout();
-      window.location.href = '/login';
+      window.location.href = '/login?session_expired=1';
     }
     return res;
   }, [logout]);

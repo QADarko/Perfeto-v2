@@ -1,0 +1,13 @@
+README.md
+pyproject.toml
+perfeto/__init__.py
+perfeto/__main__.py
+perfeto/cli.py
+perfeto/core.py
+perfeto/ssrf.py
+perfeto.egg-info/PKG-INFO
+perfeto.egg-info/SOURCES.txt
+perfeto.egg-info/dependency_links.txt
+perfeto.egg-info/entry_points.txt
+perfeto.egg-info/requires.txt
+perfeto.egg-info/top_level.txt

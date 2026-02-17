@@ -4,16 +4,17 @@ import os
 import re
 from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, UploadFile, File, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, UploadFile, File, Request, Response, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer, OAuth2PasswordRequestForm
-from pydantic import BaseModel, HttpUrl
+from pydantic import BaseModel, Field, HttpUrl
 
 import perfeto
 import json
 import dataclasses
 
-from backend import auth, workspaces
+from backend import auth, db as backend_db, workspaces
 
 # Safe report id: alphanumeric, underscore, hyphen only (no path traversal)
 REPORT_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]+$")
@@ -34,12 +35,12 @@ class RunRequest(BaseModel):
     ] = "api"
     workspace_id: Optional[str] = None
     environment: Optional[str] = None
-    collection_name: Optional[str] = None  # when scope=collection: run only this group
+    collection_name: Optional[str] = Field(None, max_length=256)
     url: Optional[HttpUrl] = None
     method: Optional[str] = None
-    timeout: int = perfeto.DEFAULT_TIMEOUT_S
-    vus: Optional[int] = None
-    duration: Optional[int] = None
+    timeout: int = Field(perfeto.DEFAULT_TIMEOUT_S, ge=1, le=300)  # 1–300 s
+    vus: Optional[int] = Field(None, ge=1, le=perfeto.MAX_VUS_CAP)
+    duration: Optional[int] = Field(None, ge=1, le=600)  # 1–600 s (10 min cap)
 
 
 class RunResponse(BaseModel):
@@ -64,21 +65,21 @@ class RequestDetail(BaseModel):
 
 class CreateRequestRequest(BaseModel):
     """Create a new API request in a collection group."""
-    group_name: str
-    name: str  # request name (will form name_path = group_name/name)
+    group_name: str = Field(..., min_length=1, max_length=256)
+    name: str = Field(..., min_length=1, max_length=256)
     method: str = "GET"
-    url: str = ""
+    url: str = Field("", max_length=8192)
     headers: Optional[Dict[str, str]] = None
-    body: Optional[str] = None
+    body: Optional[str] = Field(None, max_length=512_000)
 
 
 class UpdateRequestRequest(BaseModel):
     """Update an existing request by name_path."""
-    name_path: str
+    name_path: str = Field(..., min_length=1, max_length=512)
     method: Optional[str] = None
-    url: Optional[str] = None
+    url: Optional[str] = Field(None, max_length=8192)
     headers: Optional[Dict[str, str]] = None
-    body: Optional[str] = None
+    body: Optional[str] = Field(None, max_length=512_000)
 
 
 class CollectionSummary(BaseModel):
@@ -97,13 +98,18 @@ class ReportSummary(BaseModel):
 
 
 class RegisterRequest(BaseModel):
-    email: str
-    password: str
+    email: str = Field(..., min_length=1, max_length=256)
+    password: str = Field(..., min_length=8, max_length=256)
 
 
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    refresh_token: Optional[str] = None
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: Optional[str] = None
 
 
 class MeResponse(BaseModel):
@@ -116,18 +122,28 @@ class WorkspaceItem(BaseModel):
 
 
 class CreateWorkspaceRequest(BaseModel):
-    name: str
+    name: str = Field(..., min_length=1, max_length=128)
 
 
 security = HTTPBearer(auto_error=False)
+# Cookie name for httpOnly token (hybrid: frontend can use Bearer or cookie)
+AUTH_COOKIE_NAME = "perfeto_token"
+AUTH_COOKIE_MAX_AGE = 60 * 60 * 24 * 7  # 7 days for refresh; access is shorter
 
 
-def get_current_user(
-    creds: Optional[HTTPAuthorizationCredentials] = Depends(security),
-) -> str:
-    if not creds:
+def _token_from_request(request: Request) -> Optional[str]:
+    """Get token from Authorization Bearer or from httpOnly cookie (hybrid auth)."""
+    auth_header = request.headers.get("Authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        return auth_header[7:].strip()
+    return request.cookies.get(AUTH_COOKIE_NAME)
+
+
+def get_current_user(request: Request) -> str:
+    token = _token_from_request(request)
+    if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    email = auth.decode_token(creds.credentials)
+    email = auth.decode_token(token)
     if not email:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
     if not auth.get_user_by_email(email):
@@ -169,13 +185,38 @@ def validate_safe_name(name: str, field: str = "name") -> None:
 
 app = FastAPI(title="Perfeto API", version="1.0.0")
 
-# Security headers for all responses (internal data protection)
+# Security: production flag for HSTS and error masking (must be defined before handlers that use it)
+_PERFETO_ENV = os.environ.get("PERFETO_ENV", "").strip().lower()
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """In production, never expose stack traces or internal details to the client."""
+    if _PERFETO_ENV == "production":
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "An unexpected error occurred. Please try again later."},
+        )
+    raise exc
+
+
+# CSP strategy: API host returns JSON (no CSP). Only doc pages (/docs, /redoc) get CSP.
+# When UI is on same origin, serve SPA with a strict CSP from your static server (no unsafe-inline for scripts).
+# We do not set default-src on API routes to avoid breaking non-browser clients.
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    if request.url.path.startswith("/docs") or request.url.path.startswith("/redoc"):
+        # Swagger/ReDoc require inline scripts; scope CSP to doc pages only
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'"
+        )
+    if _PERFETO_ENV == "production":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains; preload"
     return response
 
 _cors_origins = os.environ.get("PERFETO_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").strip().split(",")
@@ -219,13 +260,58 @@ def register(req: RegisterRequest, request: Request) -> Dict[str, Any]:
     return {"email": user["email"], "message": "Registered. You can sign in."}
 
 
+def _cookie_params() -> dict:
+    """httpOnly, Secure in production, SameSite=Lax for CSRF protection."""
+    secure = os.environ.get("PERFETO_ENV", "").strip().lower() == "production"
+    return {
+        "key": AUTH_COOKIE_NAME,
+        "httponly": True,
+        "secure": secure,
+        "samesite": "lax",
+        "max_age": AUTH_COOKIE_MAX_AGE,
+    }
+
+
 @app.post("/api/login", response_model=TokenResponse)
-def login(request: Request, form: OAuth2PasswordRequestForm = Depends()) -> TokenResponse:
+def login(request: Request, form: OAuth2PasswordRequestForm = Depends()):
     auth.check_rate_limit(request, form.username)
     user = auth.authenticate_user(form.username, form.password)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    return TokenResponse(access_token=auth.create_access_token(user["email"]))
+    access_token = auth.create_access_token(user["email"])
+    refresh_token = auth.create_refresh_token(user["email"])
+    response = JSONResponse(
+        content={"access_token": access_token, "token_type": "bearer", "refresh_token": refresh_token}
+    )
+    # Set httpOnly cookie with access token (client can use credentials: 'include' and skip localStorage)
+    response.set_cookie(value=access_token, **{**_cookie_params(), "max_age": 60 * auth.ACCESS_TOKEN_EXPIRE_MINUTES})
+    # Optional: set refresh in separate cookie for /api/refresh; here we send in body for hybrid
+    return response
+
+
+@app.post("/api/logout")
+def logout():
+    """Clear auth cookie. No-op if not using cookies."""
+    response = JSONResponse(content={"message": "Logged out"})
+    response.delete_cookie(AUTH_COOKIE_NAME, samesite="lax")
+    return response
+
+
+@app.post("/api/refresh", response_model=TokenResponse)
+def refresh(request: Request, body: Optional[RefreshRequest] = Body(None)):
+    """Issue new access token from refresh token (body or cookie). Hybrid auth."""
+    refresh_tok = request.cookies.get("perfeto_refresh")
+    if not refresh_tok and body and body.refresh_token:
+        refresh_tok = body.refresh_token
+    if not refresh_tok:
+        raise HTTPException(status_code=401, detail="Refresh token required")
+    email = auth.decode_token(refresh_tok)
+    if not email or not auth.get_user_by_email(email):
+        raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
+    access_token = auth.create_access_token(email)
+    response = JSONResponse(content={"access_token": access_token, "token_type": "bearer"})
+    response.set_cookie(value=access_token, **{**_cookie_params(), "max_age": 60 * auth.ACCESS_TOKEN_EXPIRE_MINUTES})
+    return response
 
 
 @app.get("/api/me", response_model=MeResponse)
@@ -292,7 +378,11 @@ def run_tests(req: RunRequest, email: str = Depends(get_current_user)) -> RunRes
                 status_code=400,
                 detail=f"vus cannot exceed {perfeto.MAX_VUS_CAP} (safety cap)",
             )
-        all_reqs, env = perfeto.load_project_collection_env(workspace_id, req.environment)
+        coll_file = workspaces.get_collection_file(workspace_id, email)
+        env_file = workspaces.get_env_file(workspace_id, email)
+        all_reqs, env = perfeto.load_project_collection_env(
+            workspace_id, req.environment, collection_file=coll_file, env_file=env_file
+        )
         # Optionally restrict to one collection (group) by name_path prefix
         if req.collection_name and (req.collection_name or "").strip():
             cn = (req.collection_name or "").strip()
@@ -326,24 +416,27 @@ def run_tests(req: RunRequest, email: str = Depends(get_current_user)) -> RunRes
             sec = perfeto.security_scan_from_results(api)
 
         # Map modes to payloads / status.
+        reports_dir = workspaces.get_reports_dir(workspace_id, email)
         if req.mode == "api":
             assert api is not None
-            # persist report for history (use absolute reports dir so list/get find the file)
-            perfeto.save_run_and_report(api, "api", workspace_id, workspaces.get_reports_dir(workspace_id))
+            json_path, html_path = perfeto.save_run_and_report(api, "api", workspace_id, reports_dir)
             ui_status = "passed" if int(api.get("failed", 0)) == 0 else "failed"
+            backend_db.run_insert(workspace_id, email, "api", api.get("started_at"), api.get("finished_at"), json_path, html_path, ui_status)
             return RunResponse(ui_status=ui_status, payload=api)
 
         if req.mode == "load":
             assert load is not None
-            perfeto.save_run_and_report(load, "load", workspace_id, workspaces.get_reports_dir(workspace_id))
+            json_path, html_path = perfeto.save_run_and_report(load, "load", workspace_id, reports_dir)
             ui_status = "passed" if int(load.get("failed", 0)) == 0 else "failed"
+            backend_db.run_insert(workspace_id, email, "load", load.get("started_at"), load.get("finished_at"), json_path, html_path, ui_status)
             return RunResponse(ui_status=ui_status, payload=load)
 
         if req.mode == "security":
             assert sec is not None
-            perfeto.save_run_and_report(sec, "security", workspace_id, workspaces.get_reports_dir(workspace_id))
+            json_path, html_path = perfeto.save_run_and_report(sec, "security", workspace_id, reports_dir)
             weak = int(sec.get("weak_or_missing", 0))
             ui_status = "passed" if weak == 0 else "warning"
+            backend_db.run_insert(workspace_id, email, "security", sec.get("started_at"), sec.get("finished_at"), json_path, html_path, ui_status)
             return RunResponse(ui_status=ui_status, payload=sec)
 
         # Combined modes share a suite-like structure.
@@ -375,8 +468,8 @@ def run_tests(req: RunRequest, email: str = Depends(get_current_user)) -> RunRes
         else:
             ui_status = "passed"
 
-        # save combined suite-like report
-        perfeto.save_run_and_report(combined, "suite", workspace_id, workspaces.get_reports_dir(workspace_id))
+        json_path, html_path = perfeto.save_run_and_report(combined, "suite", workspace_id, reports_dir)
+        backend_db.run_insert(workspace_id, email, "suite", combined.get("started_at"), combined.get("finished_at"), json_path, html_path, ui_status)
         return RunResponse(ui_status=ui_status, payload=combined)
 
     except SystemExit as e:
@@ -391,7 +484,7 @@ def list_collections(
 ) -> List[CollectionSummary]:
     """Return grouped collection requests. Empty list when workspace has no collection file (no 404)."""
     wid = resolve_workspace_for_user(workspace_id, email)
-    data = _load_collection_json_optional(wid)
+    data = _load_collection_json_optional(wid, email)
     if not data:
         return []
 
@@ -421,7 +514,7 @@ def list_reports(
 ) -> List[ReportSummary]:
     """List historical reports from the workspace reports directory."""
     wid = resolve_workspace_for_user(workspace_id, email)
-    reports_dir = workspaces.get_reports_dir(wid)
+    reports_dir = workspaces.get_reports_dir(wid, email)
     summaries: List[ReportSummary] = []
 
     if not os.path.isdir(reports_dir):
@@ -522,7 +615,7 @@ def get_report(
     """Return full JSON contents of a single report by id (basename without .json)."""
     validate_report_id(report_id)
     wid = resolve_workspace_for_user(workspace_id, email)
-    reports_dir = workspaces.get_reports_dir(wid)
+    reports_dir = workspaces.get_reports_dir(wid, email)
     reports_dir_abs = os.path.abspath(os.path.realpath(reports_dir))
     filename = f"{report_id}.json"
     path = os.path.join(reports_dir_abs, filename)
@@ -544,26 +637,34 @@ class ImportResponse(BaseModel):
 
 
 class RenameGroupRequest(BaseModel):
-    name: str  # new name
+    name: str = Field(..., min_length=1, max_length=256)
 
 
 @app.post("/api/import-postman", response_model=ImportResponse)
 async def import_postman(
     file: UploadFile = File(...),
-    workspace_id: Optional[str] = None,
+    workspace_id: Optional[str] = Query(None),
     email: str = Depends(get_current_user),
 ) -> ImportResponse:
     """
     Import a Postman collection JSON file and persist it into the workspace's collection.
     """
+    MAX_IMPORT_BYTES = 5 * 1024 * 1024  # 5 MB
     try:
         raw = await file.read()
+        if len(raw) > MAX_IMPORT_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File too large. Maximum size is {MAX_IMPORT_BYTES // (1024*1024)} MB.",
+            )
         data = json.loads(raw.decode("utf-8"))
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}") from e
+        raise HTTPException(status_code=400, detail="Invalid JSON or file encoding.") from e
 
     wid = resolve_workspace_for_user(workspace_id, email)
-    coll_file = workspaces.get_collection_file(wid)
+    coll_file = workspaces.get_collection_file(wid, email)
     os.makedirs(os.path.dirname(coll_file), exist_ok=True)
 
     try:
@@ -586,11 +687,9 @@ async def import_postman(
     return ImportResponse(count=len(reqs), collections=sorted(groups.keys()))
 
 
-def _load_collection_json(workspace_id: str) -> Dict[str, Any]:
+def _load_collection_json(workspace_id: str, email: str) -> Dict[str, Any]:
     """Load workspace collection JSON; raise HTTPException if missing or invalid."""
-    import os
-
-    coll_file = workspaces.get_collection_file(workspace_id)
+    coll_file = workspaces.get_collection_file(workspace_id, email)
     if not os.path.isfile(coll_file):
         raise HTTPException(status_code=404, detail="No collection in this workspace")
     try:
@@ -599,11 +698,9 @@ def _load_collection_json(workspace_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Failed to read collection: {e}") from e
 
 
-def _load_collection_json_optional(workspace_id: str) -> Optional[Dict[str, Any]]:
+def _load_collection_json_optional(workspace_id: str, email: str) -> Optional[Dict[str, Any]]:
     """Load workspace collection JSON if present; return None when file is missing (no 404)."""
-    import os
-
-    coll_file = workspaces.get_collection_file(workspace_id)
+    coll_file = workspaces.get_collection_file(workspace_id, email)
     if not os.path.isfile(coll_file):
         return None
     try:
@@ -622,7 +719,7 @@ def rename_collection_group(
     """Rename a collection group (first segment of name_path) for all requests in that group."""
     validate_safe_name(group_name, "group_name")
     wid = resolve_workspace_for_user(workspace_id, email)
-    data = _load_collection_json(wid)
+    data = _load_collection_json(wid, email)
     requests = data.get("requests") or []
     new_name = (body.name or "").strip()
     if not new_name:
@@ -640,7 +737,7 @@ def rename_collection_group(
         raise HTTPException(status_code=404, detail=f"Group not found: {group_name}")
 
     try:
-        perfeto.write_json(workspaces.get_collection_file(wid), data)
+        perfeto.write_json(workspaces.get_collection_file(wid, email), data)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save collection: {e}") from e
     return {"renamed": group_name, "to": new_name, "updated_requests": updated}
@@ -655,7 +752,7 @@ def delete_collection_group(
     """Remove all requests belonging to the given collection group."""
     validate_safe_name(group_name, "group_name")
     wid = resolve_workspace_for_user(workspace_id, email)
-    data = _load_collection_json(wid)
+    data = _load_collection_json(wid, email)
     requests = data.get("requests") or []
     prefix = group_name + "/"
     kept = [r for r in requests if (r.get("name_path") or "") != group_name and not (r.get("name_path") or "").startswith(prefix)]
@@ -665,7 +762,7 @@ def delete_collection_group(
 
     data["requests"] = kept
     try:
-        perfeto.write_json(workspaces.get_collection_file(wid), data)
+        perfeto.write_json(workspaces.get_collection_file(wid, email), data)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save collection: {e}") from e
     return {"deleted": group_name, "removed_requests": removed}
@@ -684,7 +781,7 @@ def get_request(
 
     validate_safe_name(name_path, "name_path")
     wid = resolve_workspace_for_user(workspace_id, email)
-    data = _load_collection_json(wid)
+    data = _load_collection_json(wid, email)
     requests_list = data.get("requests") or []
     decoded = urllib.parse.unquote(name_path)
     for r in requests_list:
@@ -707,7 +804,7 @@ def create_request(
 ) -> RequestDetail:
     """Add a new API request to a collection group."""
     wid = resolve_workspace_for_user(workspace_id, email)
-    data = _load_collection_json(wid)
+    data = _load_collection_json(wid, email)
     requests_list = data.get("requests") or []
     group = (body.group_name or "").strip()
     name = (body.name or "Request").strip() or "Request"
@@ -733,7 +830,7 @@ def create_request(
     requests_list.append(new_req)
     data["requests"] = requests_list
     try:
-        perfeto.write_json(workspaces.get_collection_file(wid), data)
+        perfeto.write_json(workspaces.get_collection_file(wid, email), data)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save collection: {e}") from e
     return RequestDetail(
@@ -753,7 +850,7 @@ def update_request(
 ) -> RequestDetail:
     """Update an existing request by name_path."""
     wid = resolve_workspace_for_user(workspace_id, email)
-    data = _load_collection_json(wid)
+    data = _load_collection_json(wid, email)
     requests_list = data.get("requests") or []
     name_path = (body.name_path or "").strip()
     if not name_path:
@@ -772,7 +869,7 @@ def update_request(
             if body.body is not None:
                 r["body"] = body.body
             try:
-                perfeto.write_json(workspaces.get_collection_file(wid), data)
+                perfeto.write_json(workspaces.get_collection_file(wid, email), data)
             except Exception as e:
                 raise HTTPException(status_code=500, detail=f"Failed to save collection: {e}") from e
             return RequestDetail(
@@ -796,7 +893,7 @@ def delete_request(
 
     validate_safe_name(name_path, "name_path")
     wid = resolve_workspace_for_user(workspace_id, email)
-    data = _load_collection_json(wid)
+    data = _load_collection_json(wid, email)
     requests_list = data.get("requests") or []
     decoded = urllib.parse.unquote(name_path)
     kept = [r for r in requests_list if (r.get("name_path") or "") != decoded]
@@ -804,7 +901,7 @@ def delete_request(
         raise HTTPException(status_code=404, detail="Request not found")
     data["requests"] = kept
     try:
-        perfeto.write_json(workspaces.get_collection_file(wid), data)
+        perfeto.write_json(workspaces.get_collection_file(wid, email), data)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save collection: {e}") from e
     return {"deleted": decoded}

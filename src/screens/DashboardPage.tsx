@@ -36,11 +36,14 @@ export const DashboardPage: React.FC = () => {
   const authFetch = useAuthenticatedFetch();
   const [reports, setReports] = useState<ReportSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const workspaceId = currentWorkspace?.id ?? 'default';
   const navigate = useNavigate();
 
   useEffect(() => {
     const load = async () => {
+      setLoading(true);
+      setError(null);
       try {
         const url = `${API_BASE_URL}/api/reports?workspace_id=${encodeURIComponent(workspaceId)}`;
         const res = await authFetch(url);
@@ -52,6 +55,8 @@ export const DashboardPage: React.FC = () => {
         setReports(Array.isArray(json) ? json : []);
       } catch (e: any) {
         setError(e?.message || 'Network error');
+      } finally {
+        setLoading(false);
       }
     };
     load();
@@ -83,6 +88,9 @@ export const DashboardPage: React.FC = () => {
 
         {error && (
           <p className="text-muted" style={{ color: 'var(--color-error, #e57373)' }}>{error}</p>
+        )}
+        {loading && (
+          <p className="text-muted" style={{ marginBottom: 16 }}>Loading…</p>
         )}
 
         <section className="kpi-grid">
@@ -131,7 +139,9 @@ export const DashboardPage: React.FC = () => {
             <h3 className="section-title" style={{ marginTop: 0 }}>
               Recent runs
             </h3>
-            {reports.length === 0 ? (
+            {loading ? (
+              <p className="text-muted" style={{ margin: 0 }}>Loading…</p>
+            ) : reports.length === 0 ? (
               <p className="text-muted" style={{ margin: 0 }}>No runs yet. Run API, load, or security tests from the Run page.</p>
             ) : (
               <Table>

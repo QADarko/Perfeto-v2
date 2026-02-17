@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
+import { useToast } from '../../context/ToastContext';
 import { Button } from '../ui/Button';
 import { AppLogo } from './AppLogo';
 
@@ -33,6 +34,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
 }) => {
   const navigate = useNavigate();
   const { logout } = useAuth();
+  const { addToast } = useToast();
   const [newWorkspaceName, setNewWorkspaceName] = useState('');
   const [creating, setCreating] = useState(false);
   const [envDropdownOpen, setEnvDropdownOpen] = useState(false);
@@ -70,7 +72,12 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
       if (w) {
         onWorkspaceSelect(w);
         setNewWorkspaceName('');
+        addToast('Workspace created', 'success');
+      } else {
+        addToast('Failed to create workspace', 'error');
       }
+    } catch (err) {
+      addToast(err instanceof Error ? err.message : 'Failed to create workspace', 'error');
     } finally {
       setCreating(false);
     }
@@ -101,7 +108,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
             <span className="workspace-dropdown__chevron" aria-hidden>{workspaceDropdownOpen ? '▴' : '▾'}</span>
           </button>
           {workspaceDropdownOpen && (
-            <>
+            <div className="workspace-dropdown__panel" role="presentation">
               <ul className="workspace-dropdown__menu" role="listbox">
                 {workspaces.map(w => (
                   <li key={w.id}>
@@ -132,7 +139,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                   </Button>
                 </form>
               )}
-            </>
+            </div>
           )}
         </div>
       </div>

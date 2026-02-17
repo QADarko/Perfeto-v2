@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import { API_BASE_URL, useAuthenticatedFetch } from '../../context/AuthContext';
 import { WorkspaceProvider, type WorkspaceItem } from '../../context/WorkspaceContext';
+import { ErrorBoundary } from '../ErrorBoundary';
 import { AppHeader } from './AppHeader';
 import { WorkspaceSidebar, type CollectionSummary } from './WorkspaceSidebar';
 
@@ -76,7 +77,9 @@ export const AppShell: React.FC = () => {
       const json = await res.json().catch(() => ({}));
       if (!res.ok) return null;
       await refreshWorkspaces();
-      return { id: json.id, name: json.name };
+      const id = json?.id ?? '';
+      const wsName = json?.name ?? name.trim();
+      return id ? { id, name: wsName } : null;
     } catch {
       return null;
     }
@@ -98,6 +101,7 @@ export const AppShell: React.FC = () => {
       }}
     >
       <div className="app-shell">
+        <a href="#main-content" className="skip-link">Skip to main content</a>
         <AppHeader
           environment={currentEnvironment}
           onEnvironmentChange={setCurrentEnvironment}
@@ -147,8 +151,10 @@ export const AppShell: React.FC = () => {
             onImportSuccess={refreshCollections}
             error={sidebarError}
           />
-          <main className="app-main">
-            <Outlet />
+          <main id="main-content" className="app-main" tabIndex={-1}>
+            <ErrorBoundary>
+              <Outlet />
+            </ErrorBoundary>
           </main>
         </div>
       </div>

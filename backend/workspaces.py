@@ -1,17 +1,19 @@
 """
-Workspace persistence and paths. Workspaces are stored under .perfeto/workspaces/{id}/.
-Meta (id, name, user) is in .perfeto/workspaces_meta.json.
+Workspace persistence and paths. Each user has isolated data under .perfeto/users/<hash>/workspaces/<id>/.
+Meta (id, name, user) is in SQLite (backend.db); report/collection files remain on disk.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import uuid
 from typing import Any, Dict, List
 
 import perfeto
+from backend import db
 
 META_FILE = os.path.join(perfeto.PERFETO_DIR, "workspaces_meta.json")
+USERS_DIR = os.path.join(perfeto.PERFETO_DIR, "users")
 DEFAULT_WORKSPACE_ID = "default"
 DEFAULT_WORKSPACE_NAME = "Default"
 
@@ -20,8 +22,13 @@ def _project_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def _meta_path() -> str:
-    return os.path.join(_project_root(), META_FILE)
+def _user_root(user_email: str) -> str:
+    safe = hashlib.sha256(user_email.strip().lower().encode("utf-8")).hexdigest()[:16]
+    return os.path.join(_project_root(), USERS_DIR, safe)
+
+
+def _workspace_dir(user_email: str, workspace_id: str) -> str:
+    return os.path.join(_user_root(user_email), "workspaces", workspace_id)
 
 
 def _ensure_perfeto_dir() -> None:
@@ -30,102 +37,84 @@ def _ensure_perfeto_dir() -> None:
     os.makedirs(perfeto_dir, exist_ok=True)
 
 
-def _load_meta() -> Dict[str, Any]:
-    path = _meta_path()
+def _migrate_workspaces_json_if_present(user_email: str) -> None:
+    """One-time: if workspaces_meta.json exists, ensure each workspace for this user exists in DB and dirs."""
+    path = os.path.join(_project_root(), META_FILE)
     if not os.path.isfile(path):
-        return {"workspaces": []}
+        db.workspace_ensure_default(user_email, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME)
+        _ensure_workspace_dirs(user_email, DEFAULT_WORKSPACE_ID)
+        return
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
     except Exception:
-        return {"workspaces": []}
-
-
-def _save_meta(data: Dict[str, Any]) -> None:
-    _ensure_perfeto_dir()
-    path = _meta_path()
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+        db.workspace_ensure_default(user_email, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME)
+        return
+    workspaces = data.get("workspaces") or []
+    for w in workspaces:
+        if w.get("user_email") != user_email:
+            continue
+        wid = w.get("id")
+        name = w.get("name") or "Unnamed"
+        if not wid:
+            continue
+        db.workspace_ensure_default(user_email, default_id=wid, default_name=name)
+        _ensure_workspace_dirs(user_email, wid)
+    db.workspace_ensure_default(user_email, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME)
+    _ensure_workspace_dirs(user_email, DEFAULT_WORKSPACE_ID)
 
 
 def list_workspaces(user_email: str) -> List[Dict[str, Any]]:
-    """Return workspaces owned by the user: [{ "id", "name" }, ...]."""
-    meta = _load_meta()
-    workspaces = meta.get("workspaces") or []
-    out = [
-        {"id": w["id"], "name": w["name"]}
-        for w in workspaces
-        if w.get("user_email") == user_email
-    ]
-    if not any(w["id"] == DEFAULT_WORKSPACE_ID for w in out):
-        out.insert(0, {"id": DEFAULT_WORKSPACE_ID, "name": DEFAULT_WORKSPACE_NAME})
-    return out
+    _migrate_workspaces_json_if_present(user_email)
+    db.workspace_ensure_default(user_email, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME)
+    items = db.workspace_list(user_email)
+    if not any(w["id"] == DEFAULT_WORKSPACE_ID for w in items):
+        items.insert(0, {"id": DEFAULT_WORKSPACE_ID, "name": DEFAULT_WORKSPACE_NAME})
+    return items
 
 
 def create_workspace(user_email: str, name: str) -> Dict[str, Any]:
-    """Create a workspace; ensure its directory exists. Returns { "id", "name" }."""
-    meta = _load_meta()
-    workspaces = meta.get("workspaces") or []
-    wid = str(uuid.uuid4())[:8]
-    workspaces.append({"id": wid, "name": name or "Unnamed", "user_email": user_email})
-    meta["workspaces"] = workspaces
-    _save_meta(meta)
-
-    root = _project_root()
-    ws_dir = os.path.join(root, perfeto.WORKSPACES_DIR, wid)
+    result = db.workspace_create(user_email, name or "Unnamed")
+    ws_dir = _workspace_dir(user_email, result["id"])
     os.makedirs(ws_dir, exist_ok=True)
     os.makedirs(os.path.join(ws_dir, "reports"), exist_ok=True)
-
-    return {"id": wid, "name": name or "Unnamed"}
-
-
-def get_reports_dir(workspace_id: str | None) -> str:
-    """Resolve reports directory for the workspace (absolute path)."""
-    coll, env, reports_dir = perfeto.get_workspace_paths(workspace_id or DEFAULT_WORKSPACE_ID)
-    root = _project_root()
-    if os.path.isabs(reports_dir):
-        return reports_dir
-    return os.path.join(root, reports_dir)
+    return result
 
 
-def get_collection_file(workspace_id: str | None) -> str:
-    """Resolve collection.json path for the workspace (absolute)."""
-    coll, _, _ = perfeto.get_workspace_paths(workspace_id or DEFAULT_WORKSPACE_ID)
-    root = _project_root()
-    if os.path.isabs(coll):
-        return coll
-    return os.path.join(root, coll)
+def get_reports_dir(workspace_id: str | None, user_email: str) -> str:
+    wid = workspace_id or DEFAULT_WORKSPACE_ID
+    if not user_can_access_workspace(user_email, wid):
+        raise ValueError(f"Access denied to workspace {wid}")
+    return os.path.join(_workspace_dir(user_email, wid), "reports")
 
 
-def get_env_file(workspace_id: str | None) -> str:
-    """Resolve env.json path for the workspace (absolute)."""
-    _, env, _ = perfeto.get_workspace_paths(workspace_id or DEFAULT_WORKSPACE_ID)
-    root = _project_root()
-    if os.path.isabs(env):
-        return env
-    return os.path.join(root, env)
+def get_collection_file(workspace_id: str | None, user_email: str) -> str:
+    wid = workspace_id or DEFAULT_WORKSPACE_ID
+    if not user_can_access_workspace(user_email, wid):
+        raise ValueError(f"Access denied to workspace {wid}")
+    return os.path.join(_workspace_dir(user_email, wid), "collection.json")
+
+
+def get_env_file(workspace_id: str | None, user_email: str) -> str:
+    wid = workspace_id or DEFAULT_WORKSPACE_ID
+    if not user_can_access_workspace(user_email, wid):
+        raise ValueError(f"Access denied to workspace {wid}")
+    return os.path.join(_workspace_dir(user_email, wid), "env.json")
 
 
 def ensure_default_workspace_for_user(user_email: str) -> None:
-    """Ensure the default workspace exists in meta for this user (idempotent)."""
-    meta = _load_meta()
-    workspaces = list(meta.get("workspaces") or [])
-    if any(w.get("id") == DEFAULT_WORKSPACE_ID and w.get("user_email") == user_email for w in workspaces):
-        return
-    workspaces.append({"id": DEFAULT_WORKSPACE_ID, "name": DEFAULT_WORKSPACE_NAME, "user_email": user_email})
-    meta["workspaces"] = workspaces
-    _save_meta(meta)
+    _migrate_workspaces_json_if_present(user_email)
+    db.workspace_ensure_default(user_email, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME)
+    _ensure_workspace_dirs(user_email, DEFAULT_WORKSPACE_ID)
+
+
+def _ensure_workspace_dirs(user_email: str, workspace_id: str) -> None:
+    ws_dir = _workspace_dir(user_email, workspace_id)
+    os.makedirs(ws_dir, exist_ok=True)
+    os.makedirs(os.path.join(ws_dir, "reports"), exist_ok=True)
 
 
 def user_can_access_workspace(user_email: str, workspace_id: str) -> bool:
-    """
-    Return True only if the workspace belongs to the user.
-    Used to enforce authorization before any workspace-scoped operation.
-    """
     if not workspace_id:
         return False
-    meta = _load_meta()
-    for w in meta.get("workspaces") or []:
-        if w.get("id") == workspace_id and w.get("user_email") == user_email:
-            return True
-    return False
+    return db.workspace_user_has_access(user_email, workspace_id)

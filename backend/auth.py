@@ -1,6 +1,6 @@
 """
 Secure authentication: password hashing (bcrypt), JWT tokens, rate limiting.
-Designed for Principal Engineer standards: no plaintext passwords, short-lived tokens.
+Uses SQLite for user storage (backend.db); migrates from users.json on first run if present.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from fastapi import HTTPException, Request, status
 from jose import JWTError, jwt
 
 import perfeto
+from backend import db
 
 # -----------------------------------------------------------------------------
 # Config (use env in production)
@@ -23,18 +24,16 @@ _DEFAULT_SECRET = "change-me-in-production-use-env"
 SECRET_KEY = os.environ.get("PERFETO_SECRET_KEY") or _DEFAULT_SECRET
 ALGORITHM = "HS256"
 
-# Fail-fast in production if secret is still default (secure-by-default)
 if os.environ.get("PERFETO_ENV") == "production" and SECRET_KEY == _DEFAULT_SECRET:
     raise RuntimeError(
         "PERFETO_SECRET_KEY must be set when PERFETO_ENV=production. "
         "Refusing to start with default secret."
     )
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
-# Rate limit: max attempts per window per identifier (IP + email for login)
-RATE_LIMIT_WINDOW_S = 900  # 15 min
+REFRESH_TOKEN_EXPIRE_DAYS = 7
+RATE_LIMIT_WINDOW_S = 900
 RATE_LIMIT_MAX_ATTEMPTS = 10
 
-# In-memory rate limit: (key -> list of attempt timestamps). In production use Redis.
 _rate: Dict[str, List[float]] = {}
 
 
@@ -60,28 +59,25 @@ def check_rate_limit(req: Request, email: str = "") -> None:
 
 
 # -----------------------------------------------------------------------------
-# User store (JSON file under .perfeto)
+# User store (SQLite via backend.db)
 # -----------------------------------------------------------------------------
-USERS_FILE = Path(perfeto.PERFETO_DIR) / "users.json"
-
-
-def _load_users() -> Dict[str, Dict[str, Any]]:
-    if not USERS_FILE.exists():
-        return {}
+def _migrate_users_json_if_present() -> None:
+    """One-time: if users.json exists and DB has no users, import from JSON."""
+    users_file = Path(perfeto.PERFETO_DIR) / "users.json"
+    if not users_file.exists():
+        return
+    existing = db.user_list_all()
+    if existing:
+        return
     try:
-        data = perfeto.read_json(str(USERS_FILE))
-        return data if isinstance(data, dict) else {}
+        data = perfeto.read_json(str(users_file))
+        if isinstance(data, dict):
+            db.user_migrate_from_json(data)
     except Exception:
-        return {}
-
-
-def _save_users(users: Dict[str, Dict[str, Any]]) -> None:
-    USERS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    perfeto.write_json(str(USERS_FILE), users)
+        pass
 
 
 def hash_password(password: str) -> str:
-    # bcrypt limit is 72 bytes; truncate to avoid ValueError on long passwords
     raw = password.encode("utf-8")
     if len(raw) > 72:
         raw = raw[:72]
@@ -98,27 +94,19 @@ def verify_password(plain: str, hashed: str) -> bool:
         return False
 
 
-# Default admin for initial access (change password after first login in production)
 DEFAULT_ADMIN_EMAIL = "admin@perfeto.local"
 DEFAULT_ADMIN_PASSWORD = "Admin123!"
 
 
 def ensure_admin_user() -> None:
-    """Create default admin user if no users exist (e.g. first run)."""
-    users = _load_users()
-    if users:
+    _migrate_users_json_if_present()
+    if db.user_get(DEFAULT_ADMIN_EMAIL):
         return
-    users[DEFAULT_ADMIN_EMAIL] = {
-        "email": DEFAULT_ADMIN_EMAIL,
-        "hashed_password": hash_password(DEFAULT_ADMIN_PASSWORD),
-    }
-    _save_users(users)
+    db.user_create(DEFAULT_ADMIN_EMAIL, hash_password(DEFAULT_ADMIN_PASSWORD))
 
 
 def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
-    users = _load_users()
-    key = email.strip().lower()
-    return users.get(key)
+    return db.user_get(email)
 
 
 def create_user(email: str, password: str) -> Dict[str, Any]:
@@ -129,14 +117,9 @@ def create_user(email: str, password: str) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
     if not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
         raise HTTPException(status_code=400, detail="Password must contain letters and numbers")
-    users = _load_users()
-    if email in users:
-        raise HTTPException(status_code=400, detail="Email already registered")
-    users[email] = {
-        "email": email,
-        "hashed_password": hash_password(password),
-    }
-    _save_users(users)
+    if db.user_get(email):
+        raise HTTPException(status_code=400, detail="Registration failed. Please try a different email or sign in.")
+    db.user_create(email, hash_password(password))
     return {"email": email}
 
 
@@ -159,6 +142,13 @@ def create_access_token(subject: str) -> str:
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
+def create_refresh_token(subject: str) -> str:
+    from datetime import datetime, timezone, timedelta
+    expire = datetime.now(timezone.utc) + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
+    payload = {"sub": subject, "exp": expire, "type": "refresh"}
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+
 def decode_token(token: str) -> Optional[str]:
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
@@ -167,5 +157,4 @@ def decode_token(token: str) -> Optional[str]:
         return None
 
 
-# Ensure default admin exists when auth module is loaded
 ensure_admin_user()

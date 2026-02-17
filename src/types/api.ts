@@ -90,8 +90,9 @@ export interface SecurityRunPayload {
 export interface SecurityFinding {
   name_path: string;
   https: boolean;
+  https_ok?: boolean; // legacy
   missing_headers?: string[];
-  present_headers?: Record<string, boolean>;
+  present_headers?: Record<string, string | boolean>;
 }
 
 export interface SuiteRunPayload {

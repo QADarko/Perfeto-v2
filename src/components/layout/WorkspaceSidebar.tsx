@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { API_BASE_URL, useAuthenticatedFetch } from '../../context/AuthContext';
+import { useToast } from '../../context/ToastContext';
 import { Button } from '../ui/Button';
 
 export type RequestSummary = {
@@ -61,7 +62,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   const [search, setSearch] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
-
+  const { addToast } = useToast();
   const authFetch = useAuthenticatedFetch();
   const filtered = search.trim()
     ? collections.filter(c => c.name.toLowerCase().includes(search.toLowerCase()))
@@ -81,8 +82,11 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       const json = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error((json.detail as string) || 'Import failed');
       onImportSuccess();
-    } catch (err: any) {
-      console.error(err);
+      const count = (json as { count?: number }).count;
+      addToast(count != null ? `Imported ${count} request(s)` : 'Collection imported', 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Import failed';
+      addToast(msg, 'error');
     } finally {
       e.target.value = '';
     }
