@@ -62,7 +62,7 @@ export const LoginPage: React.FC = () => {
           Sign in to Perfeto
         </h2>
         <p style={{ marginTop: 4, fontSize: 'var(--font-size-small)', color: 'var(--color-text-muted)' }}>
-          4-in-1 API · Load · Security · Performance Testing
+          API Runtime Intelligence Platform
         </p>
         {sessionExpired && (
           <p

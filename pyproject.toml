@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "perfeto"
 version = "2.0.0"
-description = "4-in-1 API · Load · Security · Performance testing. Import Postman, run tests, generate reports."
+description = "API Runtime Intelligence Platform. Import Postman, run tests, generate reports."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []

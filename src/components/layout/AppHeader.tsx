@@ -91,7 +91,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
           <div className="app-header__title">
             <div className="app-header__title-main">Perfeto</div>
             <div className="app-header__title-sub">
-              4-in-1 API · Load · Security · Performance Testing
+              API Runtime Intelligence Platform
             </div>
           </div>
         </Link>

@@ -8,8 +8,10 @@ interface PieChartProps {
 }
 
 export const PieChart: React.FC<PieChartProps> = ({ passed, failed, size = 180, label = 'Result' }) => {
-  const total = Math.max(passed + failed, 1);
-  const passedPct = Math.round((100 * passed) / total);
+  const p = Math.max(0, Number(passed) || 0);
+  const f = Math.max(0, Number(failed) || 0);
+  const total = Math.max(p + f, 1);
+  const passedPct = Math.round((100 * p) / total);
   const failedPct = 100 - passedPct;
   const r = size / 2 - 8;
   const cx = size / 2;
@@ -20,7 +22,7 @@ export const PieChart: React.FC<PieChartProps> = ({ passed, failed, size = 180, 
     return { x: cx + r * Math.cos(rad), y: cy + r * Math.sin(rad) };
   };
 
-  const passedDeg = 360 * (passed / total);
+  const passedDeg = 360 * (p / total);
   const start = polar(0);
   const end = polar(passedDeg);
   const large = passedDeg > 180 ? 1 : 0;

@@ -21,6 +21,19 @@ REPORT_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]+$")
 # Group/name_path: no ".." or absolute path segments
 UNSAFE_PATH_RE = re.compile(r"\.\.|/\.\.|\\\\|[\x00-\x1f]")
 
+# Configurable caps (env overrides; applied at runtime)
+def _cap_vus() -> int:
+    v = os.environ.get("PERFETO_MAX_VUS", "").strip()
+    return int(v) if v.isdigit() else perfeto.MAX_VUS_CAP
+
+def _cap_duration() -> int:
+    v = os.environ.get("PERFETO_MAX_DURATION", "600").strip()
+    return int(v) if v.isdigit() else 600
+
+def _cap_timeout() -> int:
+    v = os.environ.get("PERFETO_MAX_TIMEOUT", "300").strip()
+    return int(v) if v.isdigit() else 300
+
 
 class RunRequest(BaseModel):
     scope: Literal["collection", "single"]
@@ -359,9 +372,14 @@ def run_tests(req: RunRequest, email: str = Depends(get_current_user)) -> RunRes
                 timeout_s=req.timeout,
             )
             ui_status: Literal["passed", "failed", "warning"] = "passed" if result.ok else "failed"
+            started_at = perfeto.now_iso()
+            finished_at = perfeto.now_iso()
             payload: Dict[str, Any] = {
                 "type": "single",
+                "started_at": started_at,
+                "finished_at": finished_at,
                 "url": str(req.url),
+                "method": method,
                 "ok": result.ok,
                 "status": result.status,
                 "elapsed_ms": result.elapsed_ms,
@@ -369,14 +387,23 @@ def run_tests(req: RunRequest, email: str = Depends(get_current_user)) -> RunRes
                 "headers": result.headers,
                 "body_preview": result.body_text[:4000] if result.body_text else "",
             }
+            workspace_id = resolve_workspace_for_user(req.workspace_id, email)
+            reports_dir = workspaces.get_reports_dir(workspace_id, email)
+            json_path, html_path = perfeto.save_run_and_report(payload, "single", workspace_id, reports_dir)
+            targets = str(req.url)[:500] if req.url else None
+            audit_params = json.dumps({"timeout": req.timeout})
+            backend_db.run_insert(workspace_id, email, "single", started_at, finished_at, json_path, html_path, ui_status, targets=targets, params=audit_params)
             return RunResponse(ui_status=ui_status, payload=payload)
 
         # Collection‑based flows use the existing Perfeto runners.
         workspace_id = resolve_workspace_for_user(req.workspace_id, email)
-        if req.vus is not None and req.vus > perfeto.MAX_VUS_CAP:
+        cap_vus = _cap_vus()
+        cap_dur = _cap_duration()
+        cap_time = _cap_timeout()
+        if req.vus is not None and req.vus > cap_vus:
             raise HTTPException(
                 status_code=400,
-                detail=f"vus cannot exceed {perfeto.MAX_VUS_CAP} (safety cap)",
+                detail=f"vus cannot exceed {cap_vus} (safety cap)",
             )
         coll_file = workspaces.get_collection_file(workspace_id, email)
         env_file = workspaces.get_env_file(workspace_id, email)
@@ -399,44 +426,51 @@ def run_tests(req: RunRequest, email: str = Depends(get_current_user)) -> RunRes
                     status_code=400,
                     detail=f"No requests in collection '{cn}'. Add requests or choose another collection.",
                 )
-        vus = req.vus or 5
-        duration = req.duration or 30
+        vus = min(req.vus or 5, cap_vus)
+        duration = min(req.duration or 30, cap_dur)
+        timeout_s = min(req.timeout, cap_time)
+        # Audit: who, targets, params (for audit trail)
+        targets = (req.collection_name or "").strip() if req.scope == "collection" else (str(req.url)[:500] if req.url else None)
+        audit_params = json.dumps({"mode": req.mode, "vus": vus, "duration": duration, "timeout": timeout_s})
 
         api: Optional[Dict[str, Any]] = None
         load: Optional[Dict[str, Any]] = None
         sec: Optional[Dict[str, Any]] = None
 
         if req.mode in ("api", "api+load", "api+security", "api+load+security", "load+security", "security"):
-            api = perfeto.run_functional(all_reqs, env, req.timeout)
+            api = perfeto.run_functional(all_reqs, env, timeout_s)
         if req.mode in ("load", "api+load", "load+security", "api+load+security"):
-            load = perfeto.run_load(all_reqs, env, req.timeout, vus, duration)
+            load = perfeto.run_load(all_reqs, env, timeout_s, vus, duration)
         if req.mode in ("security", "api+security", "load+security", "api+load+security"):
             if api is None:
-                api = perfeto.run_functional(all_reqs, env, req.timeout)
+                api = perfeto.run_functional(all_reqs, env, timeout_s)
             sec = perfeto.security_scan_from_results(api)
 
         # Map modes to payloads / status.
         reports_dir = workspaces.get_reports_dir(workspace_id, email)
         if req.mode == "api":
             assert api is not None
+            api["scores"] = perfeto.compute_scores(api)
             json_path, html_path = perfeto.save_run_and_report(api, "api", workspace_id, reports_dir)
             ui_status = "passed" if int(api.get("failed", 0)) == 0 else "failed"
-            backend_db.run_insert(workspace_id, email, "api", api.get("started_at"), api.get("finished_at"), json_path, html_path, ui_status)
+            backend_db.run_insert(workspace_id, email, "api", api.get("started_at"), api.get("finished_at"), json_path, html_path, ui_status, targets=targets, params=audit_params)
             return RunResponse(ui_status=ui_status, payload=api)
 
         if req.mode == "load":
             assert load is not None
+            load["scores"] = perfeto.compute_scores(load)
             json_path, html_path = perfeto.save_run_and_report(load, "load", workspace_id, reports_dir)
             ui_status = "passed" if int(load.get("failed", 0)) == 0 else "failed"
-            backend_db.run_insert(workspace_id, email, "load", load.get("started_at"), load.get("finished_at"), json_path, html_path, ui_status)
+            backend_db.run_insert(workspace_id, email, "load", load.get("started_at"), load.get("finished_at"), json_path, html_path, ui_status, targets=targets, params=audit_params)
             return RunResponse(ui_status=ui_status, payload=load)
 
         if req.mode == "security":
             assert sec is not None
+            sec["scores"] = perfeto.compute_scores(sec)
             json_path, html_path = perfeto.save_run_and_report(sec, "security", workspace_id, reports_dir)
             weak = int(sec.get("weak_or_missing", 0))
             ui_status = "passed" if weak == 0 else "warning"
-            backend_db.run_insert(workspace_id, email, "security", sec.get("started_at"), sec.get("finished_at"), json_path, html_path, ui_status)
+            backend_db.run_insert(workspace_id, email, "security", sec.get("started_at"), sec.get("finished_at"), json_path, html_path, ui_status, targets=targets, params=audit_params)
             return RunResponse(ui_status=ui_status, payload=sec)
 
         # Combined modes share a suite-like structure.
@@ -468,8 +502,9 @@ def run_tests(req: RunRequest, email: str = Depends(get_current_user)) -> RunRes
         else:
             ui_status = "passed"
 
+        combined["scores"] = perfeto.compute_scores(combined)
         json_path, html_path = perfeto.save_run_and_report(combined, "suite", workspace_id, reports_dir)
-        backend_db.run_insert(workspace_id, email, "suite", combined.get("started_at"), combined.get("finished_at"), json_path, html_path, ui_status)
+        backend_db.run_insert(workspace_id, email, "suite", combined.get("started_at"), combined.get("finished_at"), json_path, html_path, ui_status, targets=targets, params=audit_params)
         return RunResponse(ui_status=ui_status, payload=combined)
 
     except SystemExit as e:
@@ -558,6 +593,9 @@ def list_reports(
                     first = results[0]
                     name_path = str(first.get("name_path") or "")
                     primary_collection = name_path.split("/", 1)[0] if name_path else None
+            elif r_type == "single":
+                url = data.get("url") or ""
+                primary_collection = (url[:80] + "…") if len(url) > 80 else url if url else None
         except Exception:
             primary_collection = None
 
@@ -586,6 +624,8 @@ def list_reports(
                     status_val = "warning"
                 else:
                     status_val = "passed"
+            elif r_type == "single":
+                status_val = "passed" if data.get("ok") else "failed"
         except Exception:
             status_val = None
 

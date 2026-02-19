@@ -2,12 +2,11 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { API_BASE_URL, useAuthenticatedFetch } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-import { Card } from '../components/ui/Card';
-import { Button } from '../components/ui/Button';
-import { Table } from '../components/ui/Table';
-import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { CollectionListSection } from '../components/collections/CollectionListSection';
+import { RequestTableSection } from '../components/collections/RequestTableSection';
 import { RequestEditor } from '../components/request/RequestEditor';
+import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import type { RequestSummary } from '../components/layout/WorkspaceSidebar';
 
 export const CollectionsPage: React.FC = () => {
@@ -118,202 +117,50 @@ export const CollectionsPage: React.FC = () => {
 
   return (
     <div className="app-main__content">
-        <section className="dashboard-welcome">
-          <h1 className="page-title">Test collections</h1>
-          <p className="text-muted">
-            Select a collection in the sidebar to view and run its API requests. Use Quick run to execute functional, load, security, or full suite tests.
-          </p>
-        </section>
+      <CollectionListSection
+        collections={collections}
+        renaming={renaming}
+        renameValue={renameValue}
+        onRenameValueChange={setRenameValue}
+        onStartRename={startRename}
+        onCancelRename={cancelRename}
+        onSubmitRename={submitRename}
+        onDeleteClick={handleDeleteClick}
+        deleting={deleting}
+      />
 
-        {collections.length > 0 && (
-          <Card style={{ marginBottom: 24 }}>
-            <h3 className="section-title" style={{ marginTop: 0 }}>Collections</h3>
-            <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
-              {collections.map(col => (
-                <li
-                  key={col.name}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 12,
-                    padding: '10px 0',
-                    borderBottom: '1px solid var(--color-border-card)',
-                  }}
-                >
-                  {renaming === col.name ? (
-                    <>
-                      <input
-                        type="text"
-                        className="field-input"
-                        value={renameValue}
-                        onChange={e => setRenameValue(e.target.value)}
-                        onKeyDown={e => { if (e.key === 'Enter') submitRename(); if (e.key === 'Escape') cancelRename(); }}
-                        style={{ flex: 1, maxWidth: 280 }}
-                        autoFocus
-                      />
-                      <Button type="button" variant="primary" onClick={submitRename}>Save</Button>
-                      <Button type="button" variant="ghost" onClick={cancelRename}>Cancel</Button>
-                    </>
-                  ) : (
-                    <>
-                      <strong>{col.name}</strong>
-                      <span style={{ color: 'var(--color-text-muted)', fontSize: 'var(--font-size-small)' }}>
-                        ({col.requests.length} requests)
-                      </span>
-                      <Button type="button" variant="ghost" size="small" onClick={() => startRename(col.name)}>Rename</Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="small"
-                        onClick={() => handleDeleteClick(col.name)}
-                        disabled={deleting === col.name}
-                      >
-                        {deleting === col.name ? 'Deleting…' : 'Delete'}
-                      </Button>
-                    </>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </Card>
-        )}
+      <RequestTableSection
+        selectedCollection={selectedCollection}
+        currentRequests={currentRequests}
+        onAddRequest={() => { setEditorMode('create'); setEditingNamePath(null); }}
+        onEditRequest={namePath => { setEditorMode('edit'); setEditingNamePath(namePath); }}
+        onRunRequest={handleRunRequest}
+      />
 
-        {!selectedCollection ? (
-          <Card>
-            <p className="text-muted" style={{ margin: 0 }}>
-              Select a collection from the sidebar, or use <strong>Import</strong> to add a Postman collection.
-            </p>
-          </Card>
-        ) : (
-          <Card>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
-              <h3 className="section-title" style={{ margin: 0 }}>
-                {selectedCollection} — Requests
-              </h3>
-              <Button
-                type="button"
-                variant="primary"
-                onClick={() => { setEditorMode('create'); setEditingNamePath(null); }}
-              >
-                Add API request
-              </Button>
-            </div>
-            {currentRequests.length === 0 ? (
-              <p className="text-muted" style={{ margin: 0 }}>
-                This collection has no requests. Click <strong>Add API request</strong> to create one, or Import a Postman collection.
-              </p>
-            ) : (
-              <Table>
-                <thead>
-                  <tr>
-                    <th>Method</th>
-                    <th>Request</th>
-                    <th>URL</th>
-                    <th style={{ width: 280 }}>Quick run</th>
-                    <th style={{ width: 100 }}>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {currentRequests.map(req => (
-                    <tr key={req.name_path}>
-                      <td>
-                        <span
-                          className="method-badge"
-                          style={{
-                            backgroundColor:
-                              req.method === 'GET'
-                                ? 'var(--method-get)'
-                                : req.method === 'POST'
-                                  ? 'var(--method-post)'
-                                  : req.method === 'PUT'
-                                    ? 'var(--method-put)'
-                                    : req.method === 'PATCH'
-                                      ? 'var(--method-patch)'
-                                      : req.method === 'DELETE'
-                                        ? 'var(--method-delete)'
-                                        : 'var(--color-text-muted)',
-                          }}
-                        >
-                          {req.method}
-                        </span>
-                      </td>
-                      <td>{req.name_path}</td>
-                      <td style={{ maxWidth: 280, overflow: 'hidden', textOverflow: 'ellipsis' }} title={req.url}>
-                        {req.url}
-                      </td>
-                      <td>
-                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                          <Button
-                            variant="primary"
-                            type="button"
-                            onClick={() => handleRunRequest(req, 'api')}
-                          >
-                            Functional
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            type="button"
-                            onClick={() => handleRunRequest(req, 'load')}
-                          >
-                            Load
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            type="button"
-                            onClick={() => handleRunRequest(req, 'security')}
-                          >
-                            Security
-                          </Button>
-                          <Button
-                            variant="outline"
-                            type="button"
-                            onClick={() => handleRunRequest(req, 'api+load+security')}
-                          >
-                            Suite
-                          </Button>
-                        </div>
-                      </td>
-                      <td>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          onClick={() => { setEditorMode('edit'); setEditingNamePath(req.name_path); }}
-                        >
-                          Edit
-                        </Button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </Table>
-            )}
-          </Card>
-        )}
+      <RequestEditor
+        open={editorMode !== null}
+        mode={editorMode === 'create' ? 'create' : 'edit'}
+        groupName={selectedCollection}
+        collectionNames={collections.map(c => c.name)}
+        namePath={editingNamePath}
+        workspaceId={workspaceId}
+        onClose={() => { setEditorMode(null); setEditingNamePath(null); }}
+        onSuccess={refreshCollections}
+        onOpenConfirm={opts => setConfirmDialog({ open: true, title: opts.title, message: opts.message, onConfirm: opts.onConfirm })}
+      />
 
-        <RequestEditor
-          open={editorMode !== null}
-          mode={editorMode === 'create' ? 'create' : 'edit'}
-          groupName={selectedCollection}
-          collectionNames={collections.map(c => c.name)}
-          namePath={editingNamePath}
-          workspaceId={workspaceId}
-          onClose={() => { setEditorMode(null); setEditingNamePath(null); }}
-          onSuccess={refreshCollections}
-          onOpenConfirm={opts => setConfirmDialog({ open: true, title: opts.title, message: opts.message, onConfirm: opts.onConfirm })}
-        />
-
-        <ConfirmDialog
-          open={confirmDialog.open}
-          title={confirmDialog.title}
-          message={confirmDialog.message}
-          confirmLabel={confirmDialog.title.includes('collection') ? 'Delete' : 'Delete'}
-          variant="danger"
-          onConfirm={() => {
-            confirmDialog.onConfirm();
-            setConfirmDialog(prev => ({ ...prev, open: false }));
-          }}
-          onCancel={() => setConfirmDialog(prev => ({ ...prev, open: false }))}
-        />
-      </div>
+      <ConfirmDialog
+        open={confirmDialog.open}
+        title={confirmDialog.title}
+        message={confirmDialog.message}
+        confirmLabel={confirmDialog.title.includes('collection') ? 'Delete' : 'Delete'}
+        variant="danger"
+        onConfirm={() => {
+          confirmDialog.onConfirm();
+          setConfirmDialog(prev => ({ ...prev, open: false }));
+        }}
+        onCancel={() => setConfirmDialog(prev => ({ ...prev, open: false }))}
+      />
+    </div>
   );
 };

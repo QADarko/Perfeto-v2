@@ -24,8 +24,11 @@ export const BarChart: React.FC<BarChartProps> = ({
   barColor = 'var(--color-accent-primary)',
 }) => {
   const displayItems = items.slice(0, maxBars);
-  const maxVal = Math.max(...displayItems.map(i => i.value), 1);
-  const barHeight = Math.max(14, (height - 40 - displayItems.length * 24) / displayItems.length);
+  const safeValues = displayItems.map(i => Math.max(0, Number(i.value) || 0));
+  const maxVal = Math.max(...safeValues, 1);
+  const barHeight = displayItems.length > 0
+    ? Math.max(14, (height - 40 - displayItems.length * 24) / displayItems.length)
+    : 14;
 
   return (
     <div className="bar-chart" style={{ minWidth: 280, maxWidth: 420 }}>
@@ -53,16 +56,16 @@ export const BarChart: React.FC<BarChartProps> = ({
             <div style={{ flex: 1, height: barHeight, background: 'rgba(255,255,255,0.06)', borderRadius: 4, overflow: 'hidden' }}>
               <div
                 style={{
-                  width: `${(item.value / maxVal) * 100}%`,
+                  width: `${Math.min(100, Math.max(0, (safeValues[idx] ?? 0) / maxVal * 100))}%`,
                   height: '100%',
                   background: item.color || barColor,
                   borderRadius: 4,
-                  minWidth: item.value > 0 ? 4 : 0,
+                  minWidth: (safeValues[idx] ?? 0) > 0 ? 4 : 0,
                 }}
               />
             </div>
             <span style={{ flex: '0 0 48px', fontSize: 'var(--font-size-tiny)', color: 'var(--color-text-muted)', textAlign: 'right' }}>
-              {item.value} {valueLabel}
+              {safeValues[idx] ?? 0} {valueLabel}
             </span>
           </div>
         ))}

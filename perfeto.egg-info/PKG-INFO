@@ -1,7 +1,7 @@
 Metadata-Version: 2.4
 Name: perfeto
 Version: 2.0.0
-Summary: 4-in-1 API · Load · Security · Performance testing. Import Postman, run tests, generate reports.
+Summary: API Runtime Intelligence Platform. Import Postman, run tests, generate reports.
 Requires-Python: >=3.10
 Description-Content-Type: text/markdown
 Provides-Extra: backend
@@ -13,7 +13,7 @@ Requires-Dist: bcrypt; extra == "backend"
 
 # Perfeto v2
 
-4-in-1 API · Load · Security · Performance Testing (Postman-style UI + backend).
+API Runtime Intelligence Platform.
 
 ## Run the app
 

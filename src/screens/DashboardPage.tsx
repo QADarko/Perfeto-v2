@@ -162,7 +162,7 @@ export const DashboardPage: React.FC = () => {
                     return (
                       <tr key={r.id}>
                         <td>{r.primary_collection ?? '—'}</td>
-                        <td>{r.type === 'functional' ? 'API' : r.type === 'suite' ? 'Suite' : r.type}</td>
+                        <td>{r.type === 'functional' ? 'API' : r.type === 'suite' ? 'Suite' : r.type === 'single' ? 'Single request' : r.type}</td>
                         <td><StatusPill status={status} /></td>
                         <td>{r.started_at ? formatDateTimeUTC(r.started_at) : '—'}</td>
                         <td>{durMs != null ? formatDurationMs(durMs) : '—'}</td>

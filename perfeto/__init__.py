@@ -20,6 +20,7 @@ from perfeto.core import (
     HttpResult,
     RequestDef,
     SEC_HEADERS,
+    compute_scores,
     die,
     ensure_project,
     flatten_env,
@@ -43,6 +44,7 @@ from perfeto.core import (
 
 __all__ = [
     "ssrf",
+    "compute_scores",
     "COLLECTION_FILE",
     "DEFAULT_TIMEOUT_S",
     "ENV_FILE",

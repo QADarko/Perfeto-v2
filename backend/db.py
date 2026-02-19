@@ -50,6 +50,14 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_runs_workspace ON runs(workspace_id);
         CREATE INDEX IF NOT EXISTS idx_runs_user ON runs(user_email);
     """)
+    # Audit columns on runs (who, targets, params) - add if missing
+    cur = conn.execute("PRAGMA table_info(runs)")
+    cols = {row[1] for row in cur.fetchall()}
+    if "targets" not in cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN targets TEXT")
+    if "params" not in cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN params TEXT")
+    conn.commit()
     # Workspaces: composite PK (user_email, id) so each user can have their own "default" workspace
     cur = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='workspaces'")
     if not cur.fetchone():
@@ -233,14 +241,18 @@ def run_insert(
     json_path: Optional[str],
     html_path: Optional[str],
     status: Optional[str],
+    *,
+    targets: Optional[str] = None,
+    params: Optional[str] = None,
 ) -> str:
+    """Insert run metadata. targets: e.g. collection name or URL; params: JSON of mode, vus, duration, timeout."""
     run_id = str(uuid.uuid4())[:16]
     conn = get_connection()
     try:
         conn.execute(
-            """INSERT INTO runs (id, workspace_id, user_email, run_type, started_at, finished_at, json_path, html_path, status)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (run_id, workspace_id, user_email.strip().lower(), run_type, started_at, finished_at, json_path, html_path, status),
+            """INSERT INTO runs (id, workspace_id, user_email, run_type, started_at, finished_at, json_path, html_path, status, targets, params)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (run_id, workspace_id, user_email.strip().lower(), run_type, started_at, finished_at, json_path, html_path, status, targets, params),
         )
         conn.commit()
     finally:

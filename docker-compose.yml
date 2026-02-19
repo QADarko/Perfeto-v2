@@ -1,0 +1,22 @@
+# Perfeto API (and optional frontend) for production-like runs.
+# Frontend: build with `npm run build` and deploy dist/ to Vercel/static host,
+# or add a second service that serves dist/ with nginx.
+
+services:
+  api:
+    build: .
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      - PERFETO_ENV=${PERFETO_ENV:-production}
+      - PERFETO_SECRET_KEY=${PERFETO_SECRET_KEY:-change-me-use-env}
+      - PERFETO_CORS_ORIGINS=${PERFETO_CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      - PERFETO_MAX_VUS=${PERFETO_MAX_VUS:-20}
+      - PERFETO_MAX_DURATION=${PERFETO_MAX_DURATION:-600}
+      - PERFETO_MAX_TIMEOUT=${PERFETO_MAX_TIMEOUT:-300}
+    volumes:
+      - perfeto_data:/app/.perfeto
+    restart: unless-stopped
+
+volumes:
+  perfeto_data:

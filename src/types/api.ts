@@ -28,6 +28,9 @@ export type RunPayload =
 export interface SingleRunPayload {
   type: 'single';
   url: string;
+  method?: string;
+  started_at?: string;
+  finished_at?: string;
   ok: boolean;
   status: number | null;
   elapsed_ms: number;
