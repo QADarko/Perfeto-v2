@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
-import { useAuth } from '../../context/AuthContext';
+import { API_BASE_URL, useAuth, useAuthenticatedFetch } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { Button } from '../ui/Button';
 import { AppLogo } from './AppLogo';
@@ -35,11 +35,14 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   const navigate = useNavigate();
   const { logout } = useAuth();
   const { addToast } = useToast();
+  const authFetch = useAuthenticatedFetch();
   const [newWorkspaceName, setNewWorkspaceName] = useState('');
   const [creating, setCreating] = useState(false);
   const [envDropdownOpen, setEnvDropdownOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const envDropdownRef = useRef<HTMLDivElement>(null);
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
+  const [avatarInitial, setAvatarInitial] = useState<string>('P');
 
   useEffect(() => {
     const close = (e: MouseEvent) => {
@@ -56,6 +59,34 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
     if (envDropdownOpen) document.addEventListener('click', close);
     return () => document.removeEventListener('click', close);
   }, [envDropdownOpen]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await authFetch(`${API_BASE_URL}/api/me`);
+        if (!res.ok || cancelled) return;
+        const data = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        if (typeof data.email === 'string') {
+          const email: string = data.email;
+          const firstName: string | undefined = data.first_name ?? undefined;
+          const initial = (firstName || email).trim().charAt(0).toUpperCase() || 'P';
+          setAvatarInitial(initial);
+        }
+        if (typeof data.avatar_url === 'string' && data.avatar_url) {
+          setAvatarUrl(data.avatar_url);
+        } else {
+          setAvatarUrl(null);
+        }
+      } catch {
+        // best-effort; ignore
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authFetch]);
 
   const handleLogout = () => {
     logout();
@@ -175,17 +206,18 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
         ) : (
           <span className="badge-pill badge-pill--env">{environment}</span>
         )}
-        <Link
-          to="/account"
-          className="user-avatar-link"
-          aria-label="Account"
-          title="Account"
-        >
+        <Link to="/account" className="user-avatar-link" aria-label="Account" title="Account">
           <span className="user-avatar" aria-hidden>
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ display: 'block', margin: 'auto' }}>
-              <circle cx="12" cy="8" r="4" />
-              <path d="M4 20c0-4 4-6 8-6s8 2 8 6" />
-            </svg>
+            {avatarUrl ? (
+              // eslint-disable-next-line jsx-a11y/img-redundant-alt
+              <img
+                src={avatarUrl}
+                alt="User avatar"
+                style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: '50%' }}
+              />
+            ) : (
+              <span>{avatarInitial}</span>
+            )}
           </span>
         </Link>
         <Button variant="ghost" type="button" onClick={handleLogout}>

@@ -28,6 +28,8 @@ LAST_SUITE_REPORT = os.path.join(PERFETO_DIR, "last_suite_report.html")
 
 DEFAULT_TIMEOUT_S = 30
 MAX_VUS_CAP = 20
+MAX_DURATION_CAP = 600  # 10 minutes total for all stages
+MAX_RPS_CAP = 1000      # max target RPS per stage (safety)
 
 VAR_PATTERN = re.compile(r"{{\s*([A-Za-z0-9_.-]+)\s*}}")
 _VAR_RE = re.compile(r"\{\{([A-Za-z0-9_.-]+)\}\}")

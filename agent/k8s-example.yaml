@@ -1,0 +1,50 @@
+# Example Kubernetes deployment for Perfeto private load agent.
+# 1. Create secret: kubectl create secret generic perfeto-agent-token --from-literal=token='YOUR_AGENT_TOKEN'
+# 2. Set PERFETO_CONTROL_PLANE_URL in the manifest or ConfigMap.
+# 3. kubectl apply -f agent/k8s-example.yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: perfeto-agent-token
+type: Opaque
+stringData:
+  token: ""  # Set at install time or use external secret store
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: perfeto-agent
+  labels:
+    app: perfeto-agent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: perfeto-agent
+  template:
+    metadata:
+      labels:
+        app: perfeto-agent
+    spec:
+      containers:
+        - name: agent
+          image: perfeto-agent:latest
+          env:
+            - name: PERFETO_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: perfeto-agent-token
+                  key: token
+            - name: PERFETO_CONTROL_PLANE_URL
+              value: "https://perfeto.example.com"
+            - name: PERFETO_AGENT_POLL_INTERVAL
+              value: "10"
+            - name: PERFETO_AGENT_MAX_CONCURRENT
+              value: "1"
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"

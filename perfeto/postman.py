@@ -14,6 +14,7 @@ class RequestDef:
     url: str
     headers: Dict[str, str] = dataclasses.field(default_factory=dict)
     body: Optional[str] = None
+    checks: Optional[List[Dict[str, Any]]] = None  # first-class checks: status, header_exists, jsonpath_exists, body_contains, etc.
 
 
 def parse_postman_collection(coll: Dict[str, Any]) -> List[RequestDef]:
@@ -77,12 +78,16 @@ def to_request_defs(coll: Dict[str, Any]) -> List[RequestDef]:
         for r in coll["requests"]:
             if not isinstance(r, dict):
                 continue
+            checks = r.get("checks")
+            if not isinstance(checks, list):
+                checks = None
             out.append(RequestDef(
                 name_path=str(r.get("name_path", "")),
                 method=str(r.get("method", "GET")).upper(),
                 url=str(r.get("url", "")),
                 headers=dict(r.get("headers") or {}),
                 body=r.get("body") if r.get("body") is not None else None,
+                checks=checks,
             ))
         return out
     return parse_postman_collection(coll)

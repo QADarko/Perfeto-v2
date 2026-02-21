@@ -40,10 +40,47 @@ export const RunPage: React.FC = () => {
   const [collectionName, setCollectionName] = useState<string>(initialCollection ?? '');
   const [vus, setVus] = useState<number>(5);
   const [duration, setDuration] = useState<number>(5);
+  const [rampUpSeconds, setRampUpSeconds] = useState<number>(0);
   const [timeout, setTimeoutVal] = useState<number>(30);
   const [lastResult, setLastResult] = useState<RunResponse | null>(null);
+  const [previousResult, setPreviousResult] = useState<RunResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<RunMode>(initialMode);
+  const [advancedLoadEnabled, setAdvancedLoadEnabled] = useState(false);
+  const [loadNodes, setLoadNodes] = useState(2);
+  const [scheduleEnabled, setScheduleEnabled] = useState(false);
+  const [scheduleAt, setScheduleAt] = useState('');
+  const [scheduleCron, setScheduleCron] = useState('');
+  const [autoFailOnThreshold, setAutoFailOnThreshold] = useState(false);
+  const [slaMonitoring, setSlaMonitoring] = useState(false);
+  const [slaP95Ms, setSlaP95Ms] = useState(200);
+  const [slaErrorPct, setSlaErrorPct] = useState(1);
+  const [stageProfile, setStageProfile] = useState('10s:5, 30s:50');
+  const [spikeMode, setSpikeMode] = useState(false);
+  const [stressMode, setStressMode] = useState(false);
+  const [stressErrorRate, setStressErrorRate] = useState(2);
+  const [stressStepVus, setStressStepVus] = useState(10);
+  const [stressStepDuration, setStressStepDuration] = useState(10);
+  const [stressMaxDuration, setStressMaxDuration] = useState(120);
+  const [advancedSecurityEnabled, setAdvancedSecurityEnabled] = useState(false);
+  const [securityActiveScan, setSecurityActiveScan] = useState(false);
+  const [securityInjectionDetection, setSecurityInjectionDetection] = useState(false);
+  const [securityParameterFuzzing, setSecurityParameterFuzzing] = useState(false);
+  const [securityDependencyCveScan, setSecurityDependencyCveScan] = useState(false);
+  const [securityTlsValidation, setSecurityTlsValidation] = useState(false);
+
+  useEffect(() => {
+    if (autoFailOnThreshold && !slaMonitoring) {
+      setSlaMonitoring(true);
+    }
+  }, [autoFailOnThreshold, slaMonitoring]);
+
+  useEffect(() => {
+    if (!scheduleEnabled) {
+      setScheduleAt('');
+      setScheduleCron('');
+    }
+  }, [scheduleEnabled]);
   const authFetch = useAuthenticatedFetch();
   const { addToast } = useToast();
 
@@ -69,6 +106,56 @@ export const RunPage: React.FC = () => {
     setProgress(0);
 
     try {
+      if (advancedLoadEnabled && !showLoadOptions) {
+        setError('Advanced load options require a load-enabled mode.');
+        setRunning(false);
+        return;
+      }
+      if (advancedSecurityEnabled && !(mode.includes('security'))) {
+        setError('Advanced security options require a security-enabled mode.');
+        setRunning(false);
+        return;
+      }
+      if (advancedLoadEnabled && spikeMode && stressMode) {
+        setError('Choose either spike/stages mode or stress mode, not both.');
+        setRunning(false);
+        return;
+      }
+      if (advancedLoadEnabled && spikeMode && !stageProfile.trim()) {
+        setError('Stage profile is required for spike/stages mode.');
+        setRunning(false);
+        return;
+      }
+      if (advancedLoadEnabled && scheduleEnabled && scheduleAt.trim() && scheduleCron.trim()) {
+        setError('Provide either Schedule at or Schedule cron, not both.');
+        setRunning(false);
+        return;
+      }
+      const stages = (advancedLoadEnabled && spikeMode && !stressMode && stageProfile.trim())
+        ? stageProfile.split(',').map(seg => {
+          const part = seg.trim();
+          if (!part) return null;
+          const [durRaw, vusRaw] = part.split(':').map(x => x.trim());
+          const dur = Number((durRaw || '').replace(/s$/i, ''));
+          const vusStage = Number(vusRaw);
+          if (!Number.isFinite(dur) || !Number.isFinite(vusStage)) return null;
+          return { duration_s: Math.max(1, Math.round(dur)), vus: Math.max(1, Math.round(vusStage)) };
+        }).filter(Boolean)
+        : undefined;
+      if (advancedLoadEnabled && spikeMode && (!stages || stages.length === 0)) {
+        setError('Stage profile format invalid. Example: 10s:5, 30s:50');
+        setRunning(false);
+        return;
+      }
+      const scheduleAtValue = advancedLoadEnabled && scheduleEnabled && scheduleAt.trim()
+        ? (() => {
+          const raw = scheduleAt.trim();
+          if (raw.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(raw)) return raw;
+          const d = new Date(raw);
+          if (Number.isNaN(d.getTime())) return raw;
+          return d.toISOString();
+        })()
+        : undefined;
       setProgress(15);
       const body = {
         scope,
@@ -81,6 +168,26 @@ export const RunPage: React.FC = () => {
         timeout,
         vus: showLoadOptions ? vus : undefined,
         duration: showLoadOptions ? duration : undefined,
+        ramp_up_s: showLoadOptions && rampUpSeconds > 0 ? rampUpSeconds : undefined,
+        load_nodes: advancedLoadEnabled ? loadNodes : undefined,
+        schedule_at: scheduleAtValue,
+        schedule_cron: advancedLoadEnabled && scheduleEnabled && scheduleCron.trim() ? scheduleCron.trim() : undefined,
+        auto_fail_on_threshold: advancedLoadEnabled ? autoFailOnThreshold : undefined,
+        sla_monitoring: advancedLoadEnabled ? slaMonitoring : undefined,
+        sla_p95_ms_max: advancedLoadEnabled && slaMonitoring ? slaP95Ms : undefined,
+        sla_error_pct_max: advancedLoadEnabled && slaMonitoring ? slaErrorPct : undefined,
+        stages: stages && stages.length ? stages : undefined,
+        spike_mode: advancedLoadEnabled ? spikeMode : undefined,
+        stress_mode: advancedLoadEnabled ? stressMode : undefined,
+        stress_error_rate_pct: advancedLoadEnabled && stressMode ? stressErrorRate : undefined,
+        stress_step_vus: advancedLoadEnabled && stressMode ? stressStepVus : undefined,
+        stress_step_duration_s: advancedLoadEnabled && stressMode ? stressStepDuration : undefined,
+        stress_max_duration_s: advancedLoadEnabled && stressMode ? stressMaxDuration : undefined,
+        security_active_scan: advancedSecurityEnabled ? securityActiveScan : undefined,
+        security_injection_detection: advancedSecurityEnabled ? securityInjectionDetection : undefined,
+        security_parameter_fuzzing: advancedSecurityEnabled ? securityParameterFuzzing : undefined,
+        security_dependency_cve_scan: advancedSecurityEnabled ? securityDependencyCveScan : undefined,
+        security_tls_validation: advancedSecurityEnabled ? securityTlsValidation : undefined,
       };
       const res = await authFetch(`${API_BASE_URL}/api/run`, {
         method: 'POST',
@@ -95,6 +202,7 @@ export const RunPage: React.FC = () => {
         setError(msg);
         setLastResult(null);
       } else {
+        setPreviousResult(lastResult);
         setLastResult(raw as RunResponse);
         const status = (raw as RunResponse).ui_status;
         addToast(status === 'passed' ? 'Run completed successfully' : status === 'warning' ? 'Run completed with warnings' : 'Run completed with failures', status === 'passed' ? 'success' : status === 'warning' ? 'info' : 'error');
@@ -136,6 +244,8 @@ export const RunPage: React.FC = () => {
           setVus={setVus}
           duration={duration}
           setDuration={setDuration}
+          rampUpSeconds={rampUpSeconds}
+          setRampUpSeconds={setRampUpSeconds}
           timeout={timeout}
           setTimeoutVal={setTimeoutVal}
           mode={mode}
@@ -146,10 +256,55 @@ export const RunPage: React.FC = () => {
           onRun={startRun}
           running={running}
           currentEnvironment={currentEnvironment}
+          advancedLoadEnabled={advancedLoadEnabled}
+          setAdvancedLoadEnabled={setAdvancedLoadEnabled}
+          loadNodes={loadNodes}
+          setLoadNodes={setLoadNodes}
+          scheduleEnabled={scheduleEnabled}
+          setScheduleEnabled={setScheduleEnabled}
+          scheduleAt={scheduleAt}
+          setScheduleAt={setScheduleAt}
+          scheduleCron={scheduleCron}
+          setScheduleCron={setScheduleCron}
+          autoFailOnThreshold={autoFailOnThreshold}
+          setAutoFailOnThreshold={setAutoFailOnThreshold}
+          slaMonitoring={slaMonitoring}
+          setSlaMonitoring={setSlaMonitoring}
+          slaP95Ms={slaP95Ms}
+          setSlaP95Ms={setSlaP95Ms}
+          slaErrorPct={slaErrorPct}
+          setSlaErrorPct={setSlaErrorPct}
+          stageProfile={stageProfile}
+          setStageProfile={setStageProfile}
+          spikeMode={spikeMode}
+          setSpikeMode={setSpikeMode}
+          stressMode={stressMode}
+          setStressMode={setStressMode}
+          stressErrorRate={stressErrorRate}
+          setStressErrorRate={setStressErrorRate}
+          stressStepVus={stressStepVus}
+          setStressStepVus={setStressStepVus}
+          stressStepDuration={stressStepDuration}
+          setStressStepDuration={setStressStepDuration}
+          stressMaxDuration={stressMaxDuration}
+          setStressMaxDuration={setStressMaxDuration}
+          advancedSecurityEnabled={advancedSecurityEnabled}
+          setAdvancedSecurityEnabled={setAdvancedSecurityEnabled}
+          securityActiveScan={securityActiveScan}
+          setSecurityActiveScan={setSecurityActiveScan}
+          securityInjectionDetection={securityInjectionDetection}
+          setSecurityInjectionDetection={setSecurityInjectionDetection}
+          securityParameterFuzzing={securityParameterFuzzing}
+          setSecurityParameterFuzzing={setSecurityParameterFuzzing}
+          securityDependencyCveScan={securityDependencyCveScan}
+          setSecurityDependencyCveScan={setSecurityDependencyCveScan}
+          securityTlsValidation={securityTlsValidation}
+          setSecurityTlsValidation={setSecurityTlsValidation}
         />
         <RunResponseSection
           error={error}
           lastResult={lastResult}
+          previousResult={previousResult}
           scope={scope}
           collectionName={collectionName}
           mode={mode}
@@ -157,9 +312,11 @@ export const RunPage: React.FC = () => {
           vus={vus}
           duration={duration}
           requestUrl={requestUrl}
+          requestMethod={requestMethod}
           currentEnvironment={currentEnvironment}
           onRetry={startRun}
           running={running}
+          onToast={addToast}
         />
       </section>
     </div>

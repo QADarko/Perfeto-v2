@@ -98,7 +98,15 @@ DEFAULT_ADMIN_EMAIL = "admin@perfeto.local"
 DEFAULT_ADMIN_PASSWORD = "Admin123!"
 
 
+def setup_complete() -> bool:
+    """True if at least one user exists (first-admin setup already done)."""
+    return len(db.user_list_all()) > 0
+
+
 def ensure_admin_user() -> None:
+    """Seed default admin only when NOT in production. In production use one-time create-first-admin flow."""
+    if os.environ.get("PERFETO_ENV") == "production":
+        return
     _migrate_users_json_if_present()
     if db.user_get(DEFAULT_ADMIN_EMAIL):
         return
@@ -109,7 +117,16 @@ def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
     return db.user_get(email)
 
 
-def create_user(email: str, password: str) -> Dict[str, Any]:
+def create_user(
+    email: str,
+    password: str,
+    *,
+    first_name: Optional[str] = None,
+    last_name: Optional[str] = None,
+    gender: Optional[str] = None,
+    phone: Optional[str] = None,
+    avatar_url: Optional[str] = None,
+) -> Dict[str, Any]:
     email = email.strip().lower()
     if not email or "@" not in email:
         raise HTTPException(status_code=400, detail="Invalid email")
@@ -119,8 +136,33 @@ def create_user(email: str, password: str) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="Password must contain letters and numbers")
     if db.user_get(email):
         raise HTTPException(status_code=400, detail="Registration failed. Please try a different email or sign in.")
-    db.user_create(email, hash_password(password))
-    return {"email": email}
+    # Basic, optional profile fields – validated lightly and stored if present.
+    first_name = (first_name or "").strip() or None
+    last_name = (last_name or "").strip() or None
+    gender = (gender or "").strip() or None
+    phone = (phone or "").strip() or None
+    avatar_url = (avatar_url or "").strip() or None
+    if gender and gender.lower() not in {"male", "female", "other", "prefer_not_say"}:
+        raise HTTPException(status_code=400, detail="Invalid gender value")
+    if phone and len(phone) > 64:
+        raise HTTPException(status_code=400, detail="Phone number is too long")
+    db.user_create(
+        email,
+        hash_password(password),
+        first_name=first_name,
+        last_name=last_name,
+        gender=gender,
+        phone=phone,
+        avatar_url=avatar_url,
+    )
+    return {
+        "email": email,
+        "first_name": first_name,
+        "last_name": last_name,
+        "gender": gender,
+        "phone": phone,
+        "avatar_url": avatar_url,
+    }
 
 
 def authenticate_user(email: str, password: str) -> Optional[Dict[str, Any]]:
@@ -155,6 +197,14 @@ def decode_token(token: str) -> Optional[str]:
         return payload.get("sub")
     except JWTError:
         return None
+
+
+def get_email_from_api_key(token: str) -> Optional[str]:
+    """If token looks like an API key (perfeto_...), look up by hash and return user email."""
+    if not token or not token.startswith("perfeto_"):
+        return None
+    key_hash = db.api_key_hash(token)
+    return db.api_key_get_email_by_hash(key_hash)
 
 
 ensure_admin_user()

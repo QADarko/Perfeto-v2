@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from perfeto.intelligence.quality_gate import get_failure_reasons
+from perfeto.intelligence.quality_gate import compute_security_score, get_failure_reasons
 from perfeto.intelligence.insights import generate_insights
 
 DEFAULT_P95_MS_MAX = 2000
@@ -21,6 +21,10 @@ def _grade_from_score(score: float) -> str:
     if score >= 60:
         return "D"
     return "F"
+
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
 
 
 def compute_scores(
@@ -47,9 +51,8 @@ def compute_scores(
 
     if run_type == "functional":
         total = int(payload.get("count") or 0)
-        failed = int(payload.get("failed") or 0)
         passed = int(payload.get("passed") or 0)
-        out["stability_score"] = round(10.0 * passed / total, 1) if total else 0
+        out["stability_score"] = round(_clamp(10.0 * passed / total, 0.0, 10.0), 1) if total else None
         reasons = get_failure_reasons(
             payload, p95_ms_max=p95_ms_max, fail_rate_pct_max=fail_rate_pct_max, security_score_min=security_score_min
         )
@@ -57,11 +60,20 @@ def compute_scores(
         out["quality_gate"] = "FAILED" if reasons else "PASSED"
 
     elif run_type == "load":
-        failed = int(payload.get("failed") or 0)
         samples = int(payload.get("samples") or 0)
-        error_rate = float(payload.get("error_rate_pct") or 0)
+        error_rate = float(payload.get("error_rate_pct") or 0.0)
         p95 = payload.get("p95_ms")
-        out["stability_score"] = round(10.0 * (1.0 - error_rate / 100.0), 1) if samples else 0
+        if samples > 0:
+            err_component = _clamp(1.0 - (error_rate / 100.0), 0.0, 1.0)
+            if p95 is not None and p95_ms_max > 0:
+                p95_val = float(p95)
+                lat_component = 1.0 if p95_val <= p95_ms_max else _clamp(float(p95_ms_max) / p95_val, 0.0, 1.0)
+            else:
+                lat_component = 1.0
+            stability = 10.0 * (0.7 * err_component + 0.3 * lat_component)
+            out["stability_score"] = round(_clamp(stability, 0.0, 10.0), 1)
+        else:
+            out["stability_score"] = None
         reasons = get_failure_reasons(
             payload, p95_ms_max=p95_ms_max, fail_rate_pct_max=fail_rate_pct_max, security_score_min=security_score_min
         )
@@ -70,14 +82,15 @@ def compute_scores(
 
     elif run_type == "security":
         count = int(payload.get("count") or 0)
-        https_ok = int(payload.get("https_ok") or 0)
         weak = int(payload.get("weak_or_missing") or 0)
-        base = (100.0 * https_ok / count) if count else 0
-        penalty = min(40, weak * 10)
-        score = max(0, base - penalty)
+        score = compute_security_score(payload)
         out["security_score"] = round(score, 0)
         out["security_grade"] = _grade_from_score(score)
-        out["stability_score"] = round(10.0 * (1.0 - weak / max(count, 1)), 1)
+        if count > 0:
+            stability = 10.0 * (1.0 - (max(0, min(weak, count)) / float(count)))
+            out["stability_score"] = round(_clamp(stability, 0.0, 10.0), 1)
+        else:
+            out["stability_score"] = None
         reasons = get_failure_reasons(payload, security_score_min=security_score_min)
         out["failure_reasons"] = reasons
         out["quality_gate"] = "FAILED" if reasons else "PASSED"

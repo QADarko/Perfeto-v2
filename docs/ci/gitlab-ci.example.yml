@@ -1,0 +1,38 @@
+# Merge this into your .gitlab-ci.yml or use as a separate pipeline.
+# Set CI/CD variables (masked):
+#   PERFETO_API_URL, PERFETO_AUTH_TOKEN, PERFETO_WORKSPACE_ID (optional), PERFETO_COLLECTION_NAME
+
+perfeto:
+  image: alpine:latest
+  stage: test
+  before_script:
+    - apk add --no-cache curl jq
+  script:
+    - |
+      url="${PERFETO_API_URL%/}/api/run"
+      body=$(cat <<EOF
+      {
+        "scope": "collection",
+        "mode": "api",
+        "workspace_id": "${PERFETO_WORKSPACE_ID:-}",
+        "collection_name": "${PERFETO_COLLECTION_NAME}"
+      }
+      EOF
+      )
+      resp=$(curl -s -w "\n%{http_code}" -X POST "$url" \
+        -H "Content-Type: application/json" \
+        -H "Authorization: Bearer $PERFETO_AUTH_TOKEN" \
+        -d "$body")
+      http_code=$(echo "$resp" | tail -n1)
+      json=$(echo "$resp" | sed '$d')
+      echo "Response: $json"
+      if [ "$http_code" != "200" ]; then
+        echo "Perfeto API returned HTTP $http_code"
+        exit 1
+      fi
+      status=$(echo "$json" | jq -r '.ui_status // "unknown"')
+      echo "Run status: $status"
+      if [ "$status" = "failed" ]; then
+        exit 1
+      fi
+      echo "Perfeto run passed."

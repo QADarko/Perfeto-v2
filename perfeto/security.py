@@ -1,8 +1,14 @@
-# Security: header checklist, posture, leak scan, verbose errors.
+# Security: header checklist, posture, leak scan, verbose errors, JWT/CORS/rate-limit.
 from __future__ import annotations
 
+import base64
+import json
+import os
+import socket
+import ssl
 import re
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 from perfeto.utils import now_iso
 
@@ -50,7 +56,10 @@ def posture_signals_from_headers(
     acao = headers_lower.get("access-control-allow-origin")
     if acao is not None:
         signals["cors"] = "present"
-        signals["cors_value"] = (acao[:200] if isinstance(acao, str) else str(acao)[:200])
+        acao_str = (acao[:200] if isinstance(acao, str) else str(acao)[:200]).strip()
+        signals["cors_value"] = acao_str
+        if acao_str == "*":
+            signals["cors_warning"] = "wildcard_origin"
     else:
         signals["cors"] = "missing"
     www_auth = headers_lower.get("www-authenticate")
@@ -88,6 +97,52 @@ def leak_scan(text: Optional[str], max_len: int = 20000) -> List[Dict[str, str]]
     return findings
 
 
+def rate_limit_detected(status: Optional[int], headers: Optional[Dict[str, str]]) -> bool:
+    """True if response indicates rate limiting (429 or Retry-After / x-ratelimit-* with 4xx)."""
+    if status == 429:
+        return True
+    if status is None or status < 400 or status >= 500:
+        return False
+    headers_lower = {k.lower(): v for k, v in (headers or {}).items()}
+    if any(k.startswith("x-ratelimit") or k == "retry-after" for k in headers_lower):
+        return True
+    return False
+
+
+def jwt_payload_expired(token_b64: str) -> Tuple[bool, bool]:
+    """Decode JWT payload (base64), check exp. Returns (invalid, expired)."""
+    try:
+        parts = token_b64.split(".")
+        if len(parts) != 3:
+            return True, False
+        payload_b64 = parts[1]
+        padding = 4 - len(payload_b64) % 4
+        if padding != 4:
+            payload_b64 += "=" * padding
+        raw = base64.urlsafe_b64decode(payload_b64)
+        payload = json.loads(raw)
+        exp = payload.get("exp")
+        if exp is None:
+            return False, False
+        now = int(time.time())
+        if now > exp:
+            return False, True
+        return False, False
+    except Exception:
+        return True, False
+
+
+def validate_jwt_in_body(body_preview: Optional[str]) -> Optional[Dict[str, Any]]:
+    """If body contains a JWT (eyJ...), validate it. Returns { invalid, expired } or None."""
+    if not body_preview or len(body_preview) > 20000:
+        return None
+    m = re.search(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+", body_preview)
+    if not m:
+        return None
+    invalid, expired = jwt_payload_expired(m.group(0))
+    return {"jwt_invalid": invalid, "jwt_expired": expired}
+
+
 def verbose_error_detected(status: Optional[int], body: Optional[str]) -> bool:
     """True if status is 5xx and body looks like stack trace / debug output."""
     if status is None or status < 500 or not body:
@@ -98,10 +153,74 @@ def verbose_error_detected(status: Optional[int], body: Optional[str]) -> bool:
     return False
 
 
-def security_scan_from_results(functional_run: Dict[str, Any]) -> Dict[str, Any]:
+def security_scan_from_results(functional_run: Dict[str, Any], advanced: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     started = now_iso()
     items = functional_run.get("results", [])
     findings = []
+    advanced = advanced or {}
+    advanced_enabled = any(bool(v) for v in advanced.values())
+
+    injection_patterns = [
+        re.compile(r"(?i)sql syntax|sqlite error|mysql|postgres|ora-\d+|syntax error at or near"),
+        re.compile(r"(?i)unclosed quotation mark|quoted string not properly terminated"),
+    ]
+    injection_findings: List[Dict[str, Any]] = []
+    fuzz_params: Dict[str, int] = {}
+    active_findings: List[Dict[str, Any]] = []
+    owasp_counts: Dict[str, int] = {}
+
+    def add_owasp(tag: str) -> None:
+        owasp_counts[tag] = owasp_counts.get(tag, 0) + 1
+
+    def owasp_tags_for_entry(entry: Dict[str, Any]) -> List[str]:
+        tags: List[str] = []
+        if not entry.get("https"):
+            tags.append("A02")
+        missing = entry.get("missing_headers") or []
+        if missing:
+            tags.append("A05")
+        if entry.get("verbose_error"):
+            tags.append("A05")
+        if entry.get("rate_limit_detected"):
+            tags.append("A04")
+        if entry.get("leak_scan"):
+            tags.append("A02")
+        jwt = entry.get("jwt_validation") or {}
+        if jwt.get("jwt_invalid") or jwt.get("jwt_expired"):
+            tags.append("A07")
+        inj = entry.get("injection_detection")
+        if inj:
+            tags.append("A03")
+        tls = entry.get("tls") or {}
+        if tls.get("expired") is True or tls.get("valid") is False:
+            tags.append("A02")
+        return sorted(set(tags))
+
+    def tls_check(url: str) -> Optional[Dict[str, Any]]:
+        if not url.lower().startswith("https://"):
+            return None
+        try:
+            host_port = url.split("://", 1)[1].split("/", 1)[0]
+            if ":" in host_port:
+                host, port_str = host_port.split(":", 1)
+                port = int(port_str)
+            else:
+                host, port = host_port, 443
+            ctx = ssl.create_default_context()
+            with socket.create_connection((host, port), timeout=4) as sock:
+                with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                    cert = ssock.getpeercert()
+            not_after = cert.get("notAfter")
+            if not_after:
+                exp = ssl.cert_time_to_seconds(not_after)
+                days = int((exp - time.time()) / 86400)
+                expired = days < 0
+            else:
+                days = None
+                expired = False
+            return {"valid": True, "expired": expired, "days_remaining": days}
+        except Exception:
+            return {"valid": False, "expired": False, "days_remaining": None}
 
     for r in items:
         url = r.get("url") or ""
@@ -119,13 +238,52 @@ def security_scan_from_results(functional_run: Dict[str, Any]) -> Dict[str, Any]
         entry["leak_scan"] = leak_scan(body_preview)
         status = r.get("status")
         entry["verbose_error"] = verbose_error_detected(status, body_preview)
+        entry["rate_limit_detected"] = rate_limit_detected(status, headers)
+        jwt_check = validate_jwt_in_body(body_preview)
+        if jwt_check:
+            entry["jwt_validation"] = jwt_check
+        if advanced.get("tls_validation"):
+            entry["tls"] = tls_check(url)
         findings.append(entry)
+
+        if advanced.get("injection_detection") and body_preview:
+            for pat in injection_patterns:
+                if pat.search(body_preview):
+                    injection_findings.append({
+                        "name_path": r.get("name_path"),
+                        "url": url,
+                        "pattern": pat.pattern,
+                    })
+                    entry["injection_detection"] = True
+                    break
+        if advanced.get("parameter_fuzzing") and "?" in url:
+            try:
+                query = url.split("?", 1)[1]
+                for part in query.split("&"):
+                    if "=" in part:
+                        key = part.split("=", 1)[0].strip()
+                        if key:
+                            fuzz_params[key] = fuzz_params.get(key, 0) + 1
+            except Exception:
+                pass
+        if advanced.get("active_scan"):
+            status = r.get("status")
+            if status and int(status) >= 500:
+                active_findings.append({
+                    "name_path": r.get("name_path"),
+                    "url": url,
+                    "status": status,
+                })
+
+        entry["owasp"] = owasp_tags_for_entry(entry)
+        for tag in entry["owasp"]:
+            add_owasp(tag)
 
     total = len(findings)
     https_ok = sum(1 for f in findings if f["https"])
     best_effort = sum(1 for f in findings if len(f["missing_headers"]) <= 2)
 
-    return {
+    out: Dict[str, Any] = {
         "type": "security",
         "started_at": started,
         "finished_at": now_iso(),
@@ -134,3 +292,50 @@ def security_scan_from_results(functional_run: Dict[str, Any]) -> Dict[str, Any]
         "weak_or_missing": total - best_effort,
         "findings": findings,
     }
+    if owasp_counts:
+        out["owasp_summary"] = [{"tag": k, "count": v} for k, v in sorted(owasp_counts.items())]
+    if advanced_enabled:
+        out["advanced"] = {
+            "active_scan": {
+                "enabled": bool(advanced.get("active_scan")),
+                "findings": active_findings,
+            },
+            "injection_detection": {
+                "enabled": bool(advanced.get("injection_detection")),
+                "findings": injection_findings,
+            },
+            "parameter_fuzzing": {
+                "enabled": bool(advanced.get("parameter_fuzzing")),
+                "params": [{"name": k, "count": v} for k, v in sorted(fuzz_params.items(), key=lambda x: -x[1])],
+                "total_params": sum(fuzz_params.values()),
+            },
+            "tls_validation": {
+                "enabled": bool(advanced.get("tls_validation")),
+            },
+        }
+        if advanced.get("dependency_cve_scan"):
+            py_deps = 0
+            node_deps = 0
+            try:
+                if os.path.isfile("requirements.txt"):
+                    with open("requirements.txt", "r", encoding="utf-8") as f:
+                        py_deps = sum(1 for line in f if line.strip() and not line.strip().startswith("#"))
+            except Exception:
+                pass
+            try:
+                if os.path.isfile("package-lock.json"):
+                    with open("package-lock.json", "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                        node_deps = len((data.get("dependencies") or {}).keys())
+            except Exception:
+                pass
+            out["advanced"]["dependency_cve_scan"] = {
+                "enabled": True,
+                "python_deps": py_deps,
+                "node_deps": node_deps,
+                "cves_found": 0,
+                "note": "CVE database not configured; no CVEs reported.",
+            }
+        else:
+            out["advanced"]["dependency_cve_scan"] = {"enabled": False, "cves_found": 0}
+    return out

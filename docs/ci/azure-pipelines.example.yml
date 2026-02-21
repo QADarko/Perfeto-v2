@@ -1,0 +1,47 @@
+# Add as a pipeline or job in Azure DevOps. Set pipeline variables (secret):
+#   PERFETO_API_URL, PERFETO_AUTH_TOKEN, PERFETO_WORKSPACE_ID (optional), PERFETO_COLLECTION_NAME
+
+trigger:
+  - main
+  - master
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - script: |
+      set -e
+      url="${PERFETO_API_URL%/}/api/run"
+      body=$(cat <<EOF
+      {
+        "scope": "collection",
+        "mode": "api",
+        "workspace_id": "${PERFETO_WORKSPACE_ID:-}",
+        "collection_name": "${PERFETO_COLLECTION_NAME}"
+      }
+      EOF
+      )
+      resp=$(curl -s -w "\n%{http_code}" -X POST "$url" \
+        -H "Content-Type: application/json" \
+        -H "Authorization: Bearer $PERFETO_AUTH_TOKEN" \
+        -d "$body")
+      http_code=$(echo "$resp" | tail -n1)
+      json=$(echo "$resp" | sed '$d')
+      echo "Response: $json"
+      if [ "$http_code" != "200" ]; then
+        echo "##vso[task.logissue type=error]Perfeto API returned HTTP $http_code"
+        exit 1
+      fi
+      status=$(echo "$json" | jq -r '.ui_status // "unknown"')
+      echo "Run status: $status"
+      if [ "$status" = "failed" ]; then
+        echo "##vso[task.logissue type=error]Perfeto run failed"
+        exit 1
+      fi
+      echo "Perfeto run passed."
+    displayName: Run Perfeto API tests
+    env:
+      PERFETO_API_URL: $(PERFETO_API_URL)
+      PERFETO_AUTH_TOKEN: $(PERFETO_AUTH_TOKEN)
+      PERFETO_WORKSPACE_ID: $(PERFETO_WORKSPACE_ID)
+      PERFETO_COLLECTION_NAME: $(PERFETO_COLLECTION_NAME)

@@ -34,6 +34,16 @@ describe('api types', () => {
   });
 
   it('isRunPayloadSingle identifies single payload', () => {
-    expect(isRunPayloadSingle({ type: 'single', url: 'https://x.com', ok: true, elapsed_ms: 10 })).toBe(true);
+    const single = {
+      type: 'single' as const,
+      url: 'https://x.com',
+      ok: true,
+      elapsed_ms: 10,
+      status: null as number | null,
+      error: null as string | null,
+      headers: {} as Record<string, string>,
+      body_preview: '',
+    };
+    expect(isRunPayloadSingle(single)).toBe(true);
   });
 });

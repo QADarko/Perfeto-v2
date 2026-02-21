@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "vite",
-    "dev:backend": "uvicorn backend.app:app --reload --port 8000",
+    "dev:backend": "uvicorn backend.main:app --reload --port 8000",
     "build": "vite build",
     "preview": "vite preview",
     "test": "vitest run",
@@ -26,3 +26,4 @@
     "jsdom": "^24.0.0"
   }
 }
+

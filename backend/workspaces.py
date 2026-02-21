@@ -102,6 +102,20 @@ def get_env_file(workspace_id: str | None, user_email: str) -> str:
     return os.path.join(_workspace_dir(user_email, wid), "env.json")
 
 
+def get_integrations_file(workspace_id: str | None, user_email: str) -> str:
+    wid = workspace_id or DEFAULT_WORKSPACE_ID
+    if not user_can_access_workspace(user_email, wid):
+        raise ValueError(f"Access denied to workspace {wid}")
+    return os.path.join(_workspace_dir(user_email, wid), "integrations.json")
+
+
+def get_schedules_file(workspace_id: str | None, user_email: str) -> str:
+    wid = workspace_id or DEFAULT_WORKSPACE_ID
+    if not user_can_access_workspace(user_email, wid):
+        raise ValueError(f"Access denied to workspace {wid}")
+    return os.path.join(_workspace_dir(user_email, wid), "schedules.json")
+
+
 def ensure_default_workspace_for_user(user_email: str) -> None:
     _migrate_workspaces_json_if_present(user_email)
     db.workspace_ensure_default(user_email, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME)

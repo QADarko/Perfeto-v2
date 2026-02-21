@@ -1,0 +1,60 @@
+# Copy to .github/workflows/perfeto.yml and set secrets:
+#   PERFETO_API_URL (e.g. https://api.perfeto.example.com)
+#   PERFETO_AUTH_TOKEN (Bearer token from login or API key)
+#   PERFETO_WORKSPACE_ID (optional; omit to use default workspace)
+#   PERFETO_COLLECTION_NAME (your collection name)
+
+name: Perfeto API tests
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  # schedule:
+  #   - cron: '0 2 * * *'  # optional: nightly
+
+jobs:
+  perfeto:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run Perfeto tests
+        env:
+          PERFETO_API_URL: ${{ secrets.PERFETO_API_URL }}
+          PERFETO_AUTH_TOKEN: ${{ secrets.PERFETO_AUTH_TOKEN }}
+          WORKSPACE_ID: ${{ secrets.PERFETO_WORKSPACE_ID }}
+          COLLECTION: ${{ secrets.PERFETO_COLLECTION_NAME }}
+        run: |
+          set -e
+          url="${PERFETO_API_URL%/}/api/run"
+          body=$(cat <<EOF
+          {
+            "scope": "collection",
+            "mode": "api",
+            "workspace_id": "${WORKSPACE_ID:-}",
+            "collection_name": "${COLLECTION}"
+          }
+          EOF
+          )
+          resp=$(curl -s -w "\n%{http_code}" -X POST "$url" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer $PERFETO_AUTH_TOKEN" \
+            -d "$body")
+          http_code=$(echo "$resp" | tail -n1)
+          json=$(echo "$resp" | sed '$d')
+          echo "Response: $json"
+          if [ "$http_code" != "200" ]; then
+            echo "::error::Perfeto API returned HTTP $http_code"
+            exit 1
+          fi
+          status=$(echo "$json" | jq -r '.ui_status // "unknown"')
+          echo "Run status: $status"
+          if [ "$status" = "failed" ]; then
+            echo "::error::Perfeto run failed"
+            exit 1
+          fi
+          if [ "$status" = "warning" ]; then
+            echo "::warning::Perfeto run had warnings"
+            # Uncomment to fail on warning: exit 1
+          fi
+          echo "Perfeto run passed."

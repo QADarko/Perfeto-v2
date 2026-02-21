@@ -41,12 +41,21 @@ async function fetchWithTimeout(url: string, options: RequestInit, ms: number): 
 interface AuthContextValue {
   token: string | null;
   login: (email: string, password: string) => Promise<void>;
-  register: (email: string, password: string) => Promise<void>;
+  register: (input: RegisterInput) => Promise<void>;
   logout: () => void;
   isAuthenticated: boolean;
   authError: string | null;
   setAuthError: (msg: string | null) => void;
   clearError: () => void;
+}
+
+interface RegisterInput {
+  firstName: string;
+  lastName: string;
+  gender?: string;
+  phone?: string;
+  email: string;
+  password: string;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -104,7 +113,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setTokenState(token);
   }, []);
 
-  const register = useCallback(async (email: string, password: string) => {
+  const register = useCallback(async (input: RegisterInput) => {
     setAuthError(null);
     let res: Response;
     try {
@@ -113,7 +122,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: email.trim(), password }),
+          body: JSON.stringify({
+            email: input.email.trim(),
+            password: input.password,
+            first_name: input.firstName.trim(),
+            last_name: input.lastName.trim(),
+            gender: input.gender?.trim() || undefined,
+            phone: input.phone?.trim() || undefined,
+          }),
           credentials: 'include',
         },
         AUTH_REQUEST_TIMEOUT_MS

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { API_BASE_URL, useAuthenticatedFetch } from '../context/AuthContext';
+import { useNavigate, useLocation } from 'react-router-dom';
+import { API_BASE_URL, useAuthenticatedFetch, useAuth } from '../context/AuthContext';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { KpiCard } from '../components/ui/KpiCard';
 import { Card } from '../components/ui/Card';
@@ -19,6 +19,17 @@ type ReportSummary = {
   status?: string | null;
 };
 
+type DashboardStats = {
+  total_runs: number;
+  success_rate_pct: number | null;
+  avg_response_time_ms: number | null;
+  active_vulnerabilities: number;
+  last_load_p95_ms: number | null;
+  last_load_rps: number | null;
+  sla_status: 'green' | 'yellow' | 'red' | 'unknown';
+  runs_last_7_days: number;
+};
+
 function parseDurationMs(started?: string, finished?: string): number | null {
   if (!started || !finished) return null;
   try {
@@ -31,51 +42,62 @@ function parseDurationMs(started?: string, finished?: string): number | null {
   }
 }
 
+const slaStatusLabel: Record<DashboardStats['sla_status'], string> = {
+  green: 'Healthy',
+  yellow: 'Degraded',
+  red: 'Breached',
+  unknown: 'No data',
+};
+
 export const DashboardPage: React.FC = () => {
   const { collections, selectedCollection, currentWorkspace } = useWorkspace();
   const authFetch = useAuthenticatedFetch();
+  const { isAuthenticated } = useAuth();
+  const location = useLocation();
   const [reports, setReports] = useState<ReportSummary[]>([]);
+  const [stats, setStats] = useState<DashboardStats | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const workspaceId = currentWorkspace?.id ?? 'default';
   const navigate = useNavigate();
 
   useEffect(() => {
+    if (!isAuthenticated || location.pathname !== '/dashboard') return;
+    const ac = new AbortController();
     const load = async () => {
       setLoading(true);
       setError(null);
       try {
-        const url = `${API_BASE_URL}/api/reports?workspace_id=${encodeURIComponent(workspaceId)}`;
-        const res = await authFetch(url);
-        const json = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          setError((json.detail as string) || 'Failed to load reports');
+        const [reportsRes, statsRes] = await Promise.all([
+          authFetch(`${API_BASE_URL}/api/reports?workspace_id=${encodeURIComponent(workspaceId)}`, { signal: ac.signal }),
+          authFetch(`${API_BASE_URL}/api/dashboard/stats?workspace_id=${encodeURIComponent(workspaceId)}`, { signal: ac.signal }),
+        ]);
+        if (ac.signal.aborted) return;
+        const reportsJson = await reportsRes.json().catch(() => ({}));
+        const statsJson = await statsRes.json().catch(() => ({}));
+        if (!reportsRes.ok) {
+          setError((reportsJson.detail as string) || 'Failed to load reports');
           return;
         }
-        setReports(Array.isArray(json) ? json : []);
+        setReports(Array.isArray(reportsJson) ? reportsJson : []);
+        if (statsRes.ok) {
+          setStats(statsJson as DashboardStats);
+        } else {
+          setStats(null);
+        }
       } catch (e: any) {
+        if (ac.signal.aborted || e?.name === 'AbortError') return;
         setError(e?.message || 'Network error');
       } finally {
-        setLoading(false);
+        if (!ac.signal.aborted) setLoading(false);
       }
     };
     load();
-  }, [authFetch, workspaceId]);
+    return () => ac.abort();
+  }, [isAuthenticated, location.pathname, authFetch, workspaceId]);
 
-  const totalRuns = reports.length;
   const lastReport = reports[0] ?? null;
   const lastStatus = lastReport?.status ?? '—';
-  const loadReports = reports.filter(r => r.type === 'load');
-  const avgP95 = (() => {
-    // Would need full report to get P95; show count of load runs for now
-    if (loadReports.length === 0) return '—';
-    return `${loadReports.length} load run(s)`;
-  })();
-  const failedEndpoints = (() => {
-    const functional = reports.filter(r => r.type === 'functional');
-    const failed = functional.filter(r => r.status === 'failed');
-    return failed.length;
-  })();
 
   return (
     <div className="app-main__content">
@@ -93,12 +115,63 @@ export const DashboardPage: React.FC = () => {
           <p className="text-muted" style={{ marginBottom: 16 }}>Loading…</p>
         )}
 
-        <section className="kpi-grid">
-          <KpiCard label="Total runs" value={String(totalRuns)} />
-          <KpiCard label="Last run status" value={lastStatus === 'passed' ? 'Passed' : lastStatus === 'failed' ? 'Failed' : lastStatus === 'warning' ? 'Warning' : lastStatus} />
-          <KpiCard label="Load runs" value={avgP95} />
-          <KpiCard label="Failed (API runs)" value={String(failedEndpoints)} />
-        </section>
+        {stats ? (
+          <section className="kpi-grid kpi-grid--dashboard">
+            <KpiCard
+              label="Total runs"
+              value={String(stats.total_runs)}
+              meta={stats.runs_last_7_days > 0 ? `${stats.runs_last_7_days} in last 7 days` : undefined}
+            />
+            <KpiCard
+              label="Success rate"
+              value={stats.success_rate_pct != null ? `${stats.success_rate_pct}%` : '—'}
+            />
+            <KpiCard
+              label="Avg response time"
+              value={stats.avg_response_time_ms != null ? `${Math.round(stats.avg_response_time_ms)} ms` : '—'}
+            />
+            <KpiCard
+              label="Active vulnerabilities"
+              value={String(stats.active_vulnerabilities)}
+            />
+            <KpiCard
+              label="Last load"
+              value={
+                stats.last_load_p95_ms != null || stats.last_load_rps != null
+                  ? [
+                      stats.last_load_p95_ms != null ? `P95 ${stats.last_load_p95_ms} ms` : null,
+                      stats.last_load_rps != null ? `${stats.last_load_rps} RPS` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')
+                  : '—'
+              }
+            />
+            <Card className="kpi-card sla-badge">
+              <div className="kpi-card__label">SLA health</div>
+              <div className="sla-badge__row">
+                <div
+                  className={`sla-badge__indicator sla-badge__indicator--${stats.sla_status}`}
+                  title={stats.sla_status === 'green' ? 'P95 within target' : stats.sla_status === 'red' ? 'P95 above threshold' : 'P95 degraded'}
+                  aria-label={`SLA status: ${slaStatusLabel[stats.sla_status]}`}
+                />
+                <span className="sla-badge__value">{slaStatusLabel[stats.sla_status]}</span>
+              </div>
+            </Card>
+            <KpiCard
+              label="Last run status"
+              value={lastStatus === 'passed' ? 'Passed' : lastStatus === 'failed' ? 'Failed' : lastStatus === 'warning' ? 'Warning' : lastStatus}
+            />
+          </section>
+        ) : (
+          <section className="kpi-grid kpi-grid--dashboard">
+            <KpiCard label="Total runs" value={String(reports.length)} />
+            <KpiCard
+              label="Last run status"
+              value={lastStatus === 'passed' ? 'Passed' : lastStatus === 'failed' ? 'Failed' : lastStatus === 'warning' ? 'Warning' : lastStatus}
+            />
+          </section>
+        )}
 
         <section style={{ marginTop: 24 }}>
           <Card>

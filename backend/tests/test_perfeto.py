@@ -170,7 +170,7 @@ def test_generate_report_functional_has_charts():
     html = generate_report(data)
     assert "chart-box" in html
     assert "svg" in html
-    assert "Charts" in html
+    assert "Health" in html or "Executive summary" in html  # premium report layout
     assert "66%" in html or "67%" in html  # 2/3 passed
 
 
@@ -221,3 +221,16 @@ def test_generate_report_suite_has_charts():
     html = generate_report(data)
     assert "chart-box" in html
     assert "svg" in html
+
+
+def test_generate_report_suite_has_no_nested_chart_boxes():
+    data = {
+        "type": "suite",
+        "started_at": "2026-01-01T00:00:00",
+        "finished_at": "2026-01-01T00:01:00",
+        "api": {"passed": 2, "failed": 0, "results": [{"name_path": "A/x", "elapsed_ms": 10}]},
+        "load": {"samples": 20, "failed": 0},
+        "security": {},
+    }
+    html = generate_report(data)
+    assert '<div class="chart-box"><div class="chart-box">' not in html

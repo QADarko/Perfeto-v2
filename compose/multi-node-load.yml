@@ -1,0 +1,41 @@
+# Multi-node / scaled API for higher availability or future distributed load.
+# Run from repo root:
+#   docker compose -f compose/multi-node-load.yml up -d
+#
+# This runs one API instance. For true distributed load (VUs across nodes),
+# a job queue + worker pool is required (planned). For now you can:
+# - Increase PERFETO_MAX_VUS on a single node for heavier load.
+# - Run multiple stacks (different projects) for parallel independent runs.
+
+services:
+  api:
+    build: ..
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      - PERFETO_ENV=${PERFETO_ENV:-production}
+      - PERFETO_SECRET_KEY=${PERFETO_SECRET_KEY:-change-me-use-env}
+      - PERFETO_CORS_ORIGINS=${PERFETO_CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      - PERFETO_MAX_VUS=${PERFETO_MAX_VUS:-50}
+      - PERFETO_MAX_DURATION=${PERFETO_MAX_DURATION:-600}
+      - PERFETO_MAX_TIMEOUT=${PERFETO_MAX_TIMEOUT:-300}
+    volumes:
+      - perfeto_data:/app/.perfeto
+    restart: unless-stopped
+
+  # Optional: second replica for HA. Both share the same volume; only one should
+  # run long jobs at a time unless you add a queue. Uncomment to run two API nodes.
+  # api2:
+  #   build: ..
+  #   ports:
+  #     - "8001:8000"
+  #   environment:
+  #     - PERFETO_ENV=${PERFETO_ENV:-production}
+  #     - PERFETO_SECRET_KEY=${PERFETO_SECRET_KEY}
+  #     - PERFETO_MAX_VUS=50
+  #   volumes:
+  #     - perfeto_data:/app/.perfeto
+  #   restart: unless-stopped
+
+volumes:
+  perfeto_data:

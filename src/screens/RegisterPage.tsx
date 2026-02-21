@@ -5,6 +5,10 @@ import { AppLogo } from '../components/layout/AppLogo';
 import { useAuth } from '../context/AuthContext';
 
 export const RegisterPage: React.FC = () => {
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
+  const [gender, setGender] = useState('');
+  const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -22,7 +26,14 @@ export const RegisterPage: React.FC = () => {
     clearError();
     setLoading(true);
     try {
-      await register(email, password);
+      await register({
+        firstName,
+        lastName,
+        gender: gender || undefined,
+        phone: phone || undefined,
+        email,
+        password,
+      });
       navigate('/login', { replace: true });
     } catch {
       // error shown via authError
@@ -39,7 +50,7 @@ export const RegisterPage: React.FC = () => {
           Create account
         </h2>
         <p style={{ marginTop: 4, fontSize: 'var(--font-size-small)', color: 'var(--color-text-muted)' }}>
-          Use a strong password (letters and numbers, at least 8 characters).
+          Accounts are activated immediately. Use a strong password (letters and numbers, at least 8 characters).
         </p>
 
         <form style={{ marginTop: 20, display: 'flex', flexDirection: 'column', gap: 12 }} onSubmit={handleSubmit}>
@@ -48,6 +59,51 @@ export const RegisterPage: React.FC = () => {
               {authError}
             </p>
           )}
+          <label className="field">
+            <span className="field-label">First name</span>
+            <input
+              className="field-input"
+              type="text"
+              value={firstName}
+              onChange={e => setFirstName(e.target.value)}
+              required
+              autoComplete="given-name"
+            />
+          </label>
+          <label className="field">
+            <span className="field-label">Last name</span>
+            <input
+              className="field-input"
+              type="text"
+              value={lastName}
+              onChange={e => setLastName(e.target.value)}
+              required
+              autoComplete="family-name"
+            />
+          </label>
+          <label className="field">
+            <span className="field-label">Gender</span>
+            <select
+              className="field-input"
+              value={gender}
+              onChange={e => setGender(e.target.value)}
+            >
+              <option value="">Prefer not to say</option>
+              <option value="male">Male</option>
+              <option value="female">Female</option>
+              <option value="other">Other</option>
+            </select>
+          </label>
+          <label className="field">
+            <span className="field-label">Phone</span>
+            <input
+              className="field-input"
+              type="tel"
+              value={phone}
+              onChange={e => setPhone(e.target.value)}
+              autoComplete="tel"
+            />
+          </label>
           <label className="field">
             <span className="field-label">Email</span>
             <input

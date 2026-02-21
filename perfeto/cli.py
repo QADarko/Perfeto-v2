@@ -125,7 +125,7 @@ def cmd_security(_: argparse.Namespace) -> None:
 
 
 def cmd_suite(args: argparse.Namespace) -> None:
-    all_reqs, env = load_project_collection_env()
+    all_reqs, env, collection_checks = load_project_collection_env()
 
     modes = sum([
         1 if args.collection else 0,
@@ -137,8 +137,15 @@ def cmd_suite(args: argparse.Namespace) -> None:
 
     sel = select_requests(all_reqs, args.request, args.collection, args.index)
 
-    api = run_functional(sel, env, args.timeout)
-    load = run_load(sel, env, args.timeout, args.vus, args.duration)
+    api = run_functional(sel, env, args.timeout, collection_checks=collection_checks)
+    load = run_load(
+        sel,
+        env,
+        args.timeout,
+        args.vus,
+        args.duration,
+        ramp_up_s=getattr(args, "ramp_up_s", 0) or 0,
+    )
     sec = security_scan_from_results(api)
 
     combined = {
@@ -182,9 +189,9 @@ def cmd_import_postman(args: argparse.Namespace) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> None:
-    all_reqs, env = load_project_collection_env()
+    all_reqs, env, collection_checks = load_project_collection_env()
     sel = select_requests(all_reqs, args.request, args.collection, getattr(args, "index", None))
-    data = run_functional(sel, env, args.timeout)
+    data = run_functional(sel, env, args.timeout, collection_checks=collection_checks)
 
     json_path, html_path = save_run_and_report(data, "api_*")
 
@@ -201,7 +208,7 @@ def cmd_run(args: argparse.Namespace) -> None:
 
 
 def cmd_load(args: argparse.Namespace) -> None:
-    all_reqs, env = load_project_collection_env()
+    all_reqs, env, _ = load_project_collection_env()
 
     modes = sum([
         1 if args.collection else 0,
@@ -212,7 +219,26 @@ def cmd_load(args: argparse.Namespace) -> None:
         die("You must specify exactly one of --collection, --request, or --index")
 
     sel = select_requests(all_reqs, args.request, args.collection, args.index)
-    data = run_load(sel, env, args.timeout, args.vus, args.duration)
+    weights = None
+    if getattr(args, "weights", None):
+        try:
+            weights = [int(x.strip()) for x in args.weights.split(",") if x.strip()]
+            if len(weights) != len(sel):
+                weights = None  # must match request count
+        except ValueError:
+            weights = None
+    data = run_load(
+        sel,
+        env,
+        args.timeout,
+        args.vus,
+        args.duration,
+        ramp_up_s=getattr(args, "ramp_up_s", 0) or 0,
+        think_time_ms=getattr(args, "think_time_ms", None),
+        think_time_min_ms=getattr(args, "think_time_min_ms", None),
+        think_time_max_ms=getattr(args, "think_time_max_ms", None),
+        weights=weights,
+    )
 
     json_path, html_path = save_run_and_report(data, "load_*")
 
@@ -278,6 +304,11 @@ def build_parser() -> argparse.ArgumentParser:
     s_load.add_argument("--index", type=int, help="Load test a single request by index")
     s_load.add_argument("--vus", type=int, default=5, help=f"Virtual users (max {MAX_VUS_CAP})")
     s_load.add_argument("--duration", type=int, default=30, help="Duration seconds")
+    s_load.add_argument("--ramp-up", type=int, default=0, dest="ramp_up_s", help="Ramp-up seconds")
+    s_load.add_argument("--think-time", type=int, default=None, dest="think_time_ms", help="Fixed think time (ms) after each request")
+    s_load.add_argument("--think-time-min", type=int, default=None, help="Min think time (ms)")
+    s_load.add_argument("--think-time-max", type=int, default=None, help="Max think time (ms)")
+    s_load.add_argument("--weights", type=str, default=None, help="Comma-separated weights per request (e.g. 1,2,1)")
     s_load.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S, help="Timeout seconds per request")
     s_load.set_defaults(func=cmd_load)
 

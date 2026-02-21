@@ -37,3 +37,38 @@ def test_workspace_user_has_access():
     db.workspace_ensure_default("u2@test.com", "default", "Default")
     assert db.workspace_user_has_access("u2@test.com", "default") is True
     assert db.workspace_user_has_access("u2@test.com", "other") is False
+
+
+def test_run_insert_returns_id_and_run_get():
+    from backend import db
+    db.user_create("run@test.com", "hash")
+    db.workspace_ensure_default("run@test.com", "default", "Default")
+    rid = db.run_insert(
+        "default", "run@test.com", "api",
+        "2026-01-01T00:00:00", "2026-01-01T00:01:00",
+        "/some/json.json", "/some/report.html", "passed",
+        state="completed",
+    )
+    assert rid is not None
+    assert len(rid) >= 1
+    row = db.run_get(rid)
+    assert row is not None
+    assert row["id"] == rid
+    assert row["user_email"] == "run@test.com"
+    assert row.get("state") == "completed"
+    db.run_update(rid, state="failed")
+    row2 = db.run_get(rid)
+    assert row2.get("state") == "failed"
+
+
+def test_api_key_create_list_revoke():
+    from backend import db
+    db.user_create("key@test.com", "hash")
+    key_hash = db.api_key_hash("perfeto_secret123")
+    key_id = db.api_key_create("key@test.com", key_hash, "Test key")
+    assert key_id is not None
+    assert db.api_key_get_email_by_hash(key_hash) == "key@test.com"
+    items = db.api_key_list("key@test.com")
+    assert len(items) >= 1
+    assert db.api_key_revoke(key_id, "key@test.com") is True
+    assert db.api_key_get_email_by_hash(key_hash) is None
