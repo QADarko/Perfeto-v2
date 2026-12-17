@@ -3,6 +3,21 @@ import { Card } from '../ui/Card';
 import { Button } from '../ui/Button';
 import { StatusPill } from '../ui/StatusPill';
 import type { RunMode } from '../../types/api';
+import { AdvancedLoadPack, AdvancedSecurityPack } from './AdvancedPacks';
+import { MAX_DURATION_S, type AdvancedLoad, type AdvancedSecurity, type PlanLine } from './runOptions';
+import {
+  ACCESS_TOKEN_VARIABLE,
+  BODY_CONTENT_TYPES,
+  METHODS_WITH_BODY,
+  VALID_METHODS,
+  getJsonBodyError,
+  isSecretVariable,
+  parseMethod,
+  resolveVariables,
+  type BodyContentType,
+  type HeaderRow,
+  type HttpMethod,
+} from './manualRequest';
 
 export const RUN_MODES: RunMode[] = [
   'api',
@@ -14,16 +29,6 @@ export const RUN_MODES: RunMode[] = [
   'api+load+security',
 ];
 
-export const MODES_INCLUDE_LOAD: RunMode[] = ['load', 'api+load', 'load+security', 'api+load+security'];
-
-export const VALID_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
-export type HttpMethod = (typeof VALID_METHODS)[number];
-
-export function parseMethod(value: unknown): HttpMethod {
-  if (typeof value === 'string' && VALID_METHODS.includes(value as HttpMethod)) return value as HttpMethod;
-  return 'GET';
-}
-
 export interface RunConfigPanelProps {
   scope: 'collection' | 'single';
   setScope: (s: 'collection' | 'single') => void;
@@ -31,6 +36,16 @@ export interface RunConfigPanelProps {
   setRequestUrl: (u: string) => void;
   requestMethod: HttpMethod;
   setRequestMethod: (m: HttpMethod) => void;
+  requestBody: string;
+  setRequestBody: (b: string) => void;
+  bodyContentType: BodyContentType;
+  setBodyContentType: (t: BodyContentType) => void;
+  requestHeaders: HeaderRow[];
+  setRequestHeaders: (h: HeaderRow[]) => void;
+  /** Names of the {{variables}} the manual request uses. */
+  variableNames: string[];
+  variables: Record<string, string>;
+  setVariable: (name: string, value: string) => void;
   collectionName: string;
   setCollectionName: (n: string) => void;
   collectionOptions: string[];
@@ -50,51 +65,132 @@ export interface RunConfigPanelProps {
   onRun: () => void;
   running: boolean;
   currentEnvironment: string | null;
-  advancedLoadEnabled: boolean;
-  setAdvancedLoadEnabled: (v: boolean) => void;
-  loadNodes: number;
-  setLoadNodes: (n: number) => void;
-  scheduleAt: string;
-  setScheduleAt: (v: string) => void;
-  scheduleCron: string;
-  setScheduleCron: (v: string) => void;
-  scheduleEnabled: boolean;
-  setScheduleEnabled: (v: boolean) => void;
-  autoFailOnThreshold: boolean;
-  setAutoFailOnThreshold: (v: boolean) => void;
-  slaMonitoring: boolean;
-  setSlaMonitoring: (v: boolean) => void;
-  slaP95Ms: number;
-  setSlaP95Ms: (n: number) => void;
-  slaErrorPct: number;
-  setSlaErrorPct: (n: number) => void;
-  advancedSecurityEnabled: boolean;
-  setAdvancedSecurityEnabled: (v: boolean) => void;
-  securityActiveScan: boolean;
-  setSecurityActiveScan: (v: boolean) => void;
-  securityInjectionDetection: boolean;
-  setSecurityInjectionDetection: (v: boolean) => void;
-  securityParameterFuzzing: boolean;
-  setSecurityParameterFuzzing: (v: boolean) => void;
-  securityDependencyCveScan: boolean;
-  setSecurityDependencyCveScan: (v: boolean) => void;
-  securityTlsValidation: boolean;
-  setSecurityTlsValidation: (v: boolean) => void;
-  stageProfile: string;
-  setStageProfile: (v: string) => void;
-  spikeMode: boolean;
-  setSpikeMode: (v: boolean) => void;
-  stressMode: boolean;
-  setStressMode: (v: boolean) => void;
-  stressErrorRate: number;
-  setStressErrorRate: (n: number) => void;
-  stressStepVus: number;
-  setStressStepVus: (n: number) => void;
-  stressStepDuration: number;
-  setStressStepDuration: (n: number) => void;
-  stressMaxDuration: number;
-  setStressMaxDuration: (n: number) => void;
+  advancedLoad: AdvancedLoad;
+  setAdvancedLoad: (v: AdvancedLoad) => void;
+  advancedSecurity: AdvancedSecurity;
+  setAdvancedSecurity: (v: AdvancedSecurity) => void;
+  /** What the run will do with the current settings. */
+  plan: PlanLine[];
+  /** The run is saved as a schedule instead of started. */
+  scheduled: boolean;
 }
+
+const VariableFields: React.FC<{
+  names: string[];
+  values: Record<string, string>;
+  setValue: (name: string, value: string) => void;
+  environment: string;
+}> = ({ names, values, setValue, environment }) => (
+  <div style={{ gridColumn: '1 / -1' }}>
+    <span className="field-label">Variables ({environment})</span>
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 12, marginTop: 4 }}>
+      {names.map(name => (
+        <label key={name} className="field">
+          <span className="text-muted" style={{ fontSize: 'var(--font-size-tiny)' }}>{`{{${name}}}`}</span>
+          <input
+            className="field-input"
+            type={isSecretVariable(name) ? 'password' : 'text'}
+            autoComplete="off"
+            value={values[name] ?? ''}
+            onChange={e => setValue(name, e.target.value)}
+            placeholder={/url|host/i.test(name) ? 'https://api.example.com' : 'Value'}
+          />
+        </label>
+      ))}
+    </div>
+    <span className="text-muted" style={{ fontSize: 'var(--font-size-tiny)' }}>
+      Remembered in this browser for {environment}. Passwords, tokens and keys are not saved.
+    </span>
+  </div>
+);
+
+const HeaderFields: React.FC<{
+  headers: HeaderRow[];
+  setHeaders: (h: HeaderRow[]) => void;
+}> = ({ headers, setHeaders }) => {
+  const update = (index: number, patch: Partial<HeaderRow>) =>
+    setHeaders(headers.map((h, i) => (i === index ? { ...h, ...patch } : h)));
+  return (
+    <div style={{ gridColumn: '1 / -1' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <span className="field-label">Headers</span>
+        <Button type="button" variant="ghost" onClick={() => setHeaders([...headers, { key: '', value: '' }])}>
+          + Add header
+        </Button>
+      </div>
+      {headers.map((h, i) => (
+        <div key={i} style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+          <input
+            className="field-input"
+            aria-label="Header name"
+            placeholder="Header name"
+            value={h.key}
+            onChange={e => update(i, { key: e.target.value })}
+          />
+          <input
+            className="field-input"
+            aria-label="Header value"
+            placeholder="Value"
+            value={h.value}
+            onChange={e => update(i, { value: e.target.value })}
+          />
+          <Button
+            type="button"
+            variant="ghost"
+            aria-label="Remove header"
+            onClick={() => setHeaders(headers.filter((_, n) => n !== i))}
+          >
+            Remove
+          </Button>
+        </div>
+      ))}
+    </div>
+  );
+};
+
+const RequestBodyFields: React.FC<{
+  variables: Record<string, string>;
+  body: string;
+  setBody: (b: string) => void;
+  contentType: BodyContentType;
+  setContentType: (t: BodyContentType) => void;
+}> = ({ variables, body, setBody, contentType, setContentType }) => {
+  const jsonError = getJsonBodyError(contentType, resolveVariables(body, variables));
+  return (
+    <>
+      <label className="field" style={{ gridColumnStart: 1 }}>
+        <span className="field-label">Body type</span>
+        <select
+          className="field-select"
+          value={contentType}
+          onChange={e => setContentType(e.target.value as BodyContentType)}
+        >
+          {BODY_CONTENT_TYPES.map(t => (
+            <option key={t.value} value={t.value}>{t.label}</option>
+          ))}
+        </select>
+      </label>
+      <label className="field" style={{ gridColumn: '1 / -1' }}>
+        <span className="field-label">Request body (optional)</span>
+        <textarea
+          className="field-input"
+          value={body}
+          onChange={e => setBody(e.target.value)}
+          placeholder={BODY_CONTENT_TYPES.find(t => t.value === contentType)?.placeholder}
+          rows={8}
+          maxLength={512_000}
+          spellCheck={false}
+          style={{ fontFamily: 'var(--font-mono, monospace)', resize: 'vertical' }}
+        />
+        {jsonError && (
+          <span role="status" style={{ fontSize: 'var(--font-size-tiny)', color: 'var(--color-error, #e57373)' }}>
+            Not valid JSON, will be sent as is: {jsonError}
+          </span>
+        )}
+      </label>
+    </>
+  );
+};
 
 export const RunConfigPanel: React.FC<RunConfigPanelProps> = ({
   scope,
@@ -103,6 +199,15 @@ export const RunConfigPanel: React.FC<RunConfigPanelProps> = ({
   setRequestUrl,
   requestMethod,
   setRequestMethod,
+  requestBody,
+  setRequestBody,
+  bodyContentType,
+  setBodyContentType,
+  requestHeaders,
+  setRequestHeaders,
+  variableNames,
+  variables,
+  setVariable,
   collectionName,
   setCollectionName,
   collectionOptions,
@@ -122,50 +227,12 @@ export const RunConfigPanel: React.FC<RunConfigPanelProps> = ({
   onRun,
   running,
   currentEnvironment,
-  advancedLoadEnabled,
-  setAdvancedLoadEnabled,
-  loadNodes,
-  setLoadNodes,
-  scheduleAt,
-  setScheduleAt,
-  scheduleCron,
-  setScheduleCron,
-  scheduleEnabled,
-  setScheduleEnabled,
-  autoFailOnThreshold,
-  setAutoFailOnThreshold,
-  slaMonitoring,
-  setSlaMonitoring,
-  slaP95Ms,
-  setSlaP95Ms,
-  slaErrorPct,
-  setSlaErrorPct,
-  advancedSecurityEnabled,
-  setAdvancedSecurityEnabled,
-  securityActiveScan,
-  setSecurityActiveScan,
-  securityInjectionDetection,
-  setSecurityInjectionDetection,
-  securityParameterFuzzing,
-  setSecurityParameterFuzzing,
-  securityDependencyCveScan,
-  setSecurityDependencyCveScan,
-  securityTlsValidation,
-  setSecurityTlsValidation,
-  stageProfile,
-  setStageProfile,
-  spikeMode,
-  setSpikeMode,
-  stressMode,
-  setStressMode,
-  stressErrorRate,
-  setStressErrorRate,
-  stressStepVus,
-  setStressStepVus,
-  stressStepDuration,
-  setStressStepDuration,
-  stressMaxDuration,
-  setStressMaxDuration,
+  advancedLoad,
+  setAdvancedLoad,
+  advancedSecurity,
+  setAdvancedSecurity,
+  plan,
+  scheduled,
 }) => (
   <Card>
     <h3 className="section-title" style={{ marginTop: 0 }}>
@@ -213,7 +280,8 @@ export const RunConfigPanel: React.FC<RunConfigPanelProps> = ({
               type="number"
               value={duration}
               min={1}
-              onChange={e => setDuration(Math.max(1, Number(e.target.value) || 1))}
+              max={MAX_DURATION_S}
+              onChange={e => setDuration(Math.min(MAX_DURATION_S, Math.max(1, Number(e.target.value) || 1)))}
             />
           </label>
           <label className="field">
@@ -252,7 +320,7 @@ export const RunConfigPanel: React.FC<RunConfigPanelProps> = ({
             variant={mode === m ? 'primary' : 'outline'}
             onClick={() => setMode(m)}
           >
-            {m.replace('+', ' + ')}
+            {m.split('+').join(' + ')}
           </Button>
         ))}
       </div>
@@ -277,12 +345,44 @@ export const RunConfigPanel: React.FC<RunConfigPanelProps> = ({
             <span className="field-label">Request URL</span>
             <input
               className="field-input"
-              type="url"
+              type="text"
               value={requestUrl}
               onChange={e => setRequestUrl(e.target.value)}
               placeholder="https://api.example.com/endpoint"
             />
           </label>
+          {variableNames.some(n => n !== ACCESS_TOKEN_VARIABLE) && (
+            <VariableFields
+              names={variableNames.filter(n => n !== ACCESS_TOKEN_VARIABLE)}
+              values={variables}
+              setValue={setVariable}
+              environment={currentEnvironment || 'PROD'}
+            />
+          )}
+          <label className="field" style={{ gridColumn: '1 / -1' }}>
+            <span className="field-label">Access token (optional)</span>
+            <input
+              className="field-input"
+              type="password"
+              autoComplete="off"
+              value={variables[ACCESS_TOKEN_VARIABLE] ?? ''}
+              onChange={e => setVariable(ACCESS_TOKEN_VARIABLE, e.target.value)}
+              placeholder="Paste the token from the login response"
+            />
+            <span className="text-muted" style={{ fontSize: 'var(--font-size-tiny)' }}>
+              Sent as &quot;Authorization: Bearer …&quot; unless you add an Authorization header below. Not saved.
+            </span>
+          </label>
+          <HeaderFields headers={requestHeaders} setHeaders={setRequestHeaders} />
+          {METHODS_WITH_BODY.includes(requestMethod) && (
+            <RequestBodyFields
+              variables={variables}
+              body={requestBody}
+              setBody={setRequestBody}
+              contentType={bodyContentType}
+              setContentType={setBodyContentType}
+            />
+          )}
         </>
       ) : (
         <label className="field" style={{ gridColumn: 'span 2' }}>
@@ -304,197 +404,27 @@ export const RunConfigPanel: React.FC<RunConfigPanelProps> = ({
       )}
     </div>
 
-    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 24 }}>
+    <div className="run-plan" aria-live="polite">
+      <strong>{scheduled ? 'This schedule will' : 'This run will'} perform:</strong>
+      <ul>
+        {plan.map(line => (
+          <li key={line.text} className={line.warning ? 'run-plan__warning' : undefined}>{line.text}</li>
+        ))}
+      </ul>
+    </div>
+
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 16 }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <span className={`run-status-dot run-status-dot--${runStatus}`} />
         <StatusPill status={runStatus} />
       </div>
       <Button type="button" size="large" onClick={onRun} loading={running} disabled={scope === 'collection' && !collectionName}>
-        Run test
+        {scheduled ? 'Save schedule' : 'Run test'}
       </Button>
     </div>
 
-    <div style={{ marginTop: 24, display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: 16 }}>
-      <div style={{ gridColumn: '1 / -1' }}>
-        <h4 className="section-title" style={{ margin: 0, fontSize: 'var(--font-size-small)' }}>Advanced load pack</h4>
-        <p className="text-muted" style={{ marginTop: 4, fontSize: 'var(--font-size-tiny)' }}>
-          Distributed load nodes, scheduling, and SLA monitoring.
-        </p>
-      </div>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input type="checkbox" checked={advancedLoadEnabled} onChange={e => setAdvancedLoadEnabled(e.target.checked)} disabled={!showLoadOptions} />
-        Enable advanced load
-      </label>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input type="checkbox" checked={spikeMode} onChange={e => setSpikeMode(e.target.checked)} disabled={!advancedLoadEnabled || !showLoadOptions} />
-        Spike / stages mode
-      </label>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input type="checkbox" checked={stressMode} onChange={e => setStressMode(e.target.checked)} disabled={!advancedLoadEnabled || !showLoadOptions} />
-        Stress mode
-      </label>
-      <label className="field" style={{ gridColumn: '1 / -1' }}>
-        <span className="field-label">Stage profile</span>
-        <input
-          className="field-input"
-          type="text"
-          placeholder="10s:5, 30s:50, 10s:10"
-          value={stageProfile}
-          onChange={e => setStageProfile(e.target.value)}
-          disabled={!advancedLoadEnabled || !spikeMode || !showLoadOptions}
-        />
-        <span className="text-muted" style={{ fontSize: 'var(--font-size-tiny)' }}>Format: duration:vus</span>
-      </label>
-      <label className="field">
-        <span className="field-label">Load nodes</span>
-        <input
-          className="field-input"
-          type="number"
-          value={loadNodes}
-          min={1}
-          max={20}
-          onChange={e => setLoadNodes(Math.min(20, Math.max(1, Number(e.target.value) || 1)))}
-          disabled={!advancedLoadEnabled || !showLoadOptions}
-        />
-      </label>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input type="checkbox" checked={scheduleEnabled} onChange={e => setScheduleEnabled(e.target.checked)} disabled={!advancedLoadEnabled || !showLoadOptions} />
-        Enable scheduling
-      </label>
-      <label className="field">
-        <span className="field-label">Stress error % max</span>
-        <input
-          className="field-input"
-          type="number"
-          value={stressErrorRate}
-          min={0}
-          step={0.1}
-          onChange={e => setStressErrorRate(Math.max(0, Number(e.target.value) || 0))}
-          disabled={!advancedLoadEnabled || !stressMode || !showLoadOptions}
-        />
-      </label>
-      <label className="field">
-        <span className="field-label">Stress step VUs</span>
-        <input
-          className="field-input"
-          type="number"
-          value={stressStepVus}
-          min={1}
-          onChange={e => setStressStepVus(Math.max(1, Number(e.target.value) || 1))}
-          disabled={!advancedLoadEnabled || !stressMode || !showLoadOptions}
-        />
-      </label>
-      <label className="field">
-        <span className="field-label">Stress step duration (s)</span>
-        <input
-          className="field-input"
-          type="number"
-          value={stressStepDuration}
-          min={1}
-          onChange={e => setStressStepDuration(Math.max(1, Number(e.target.value) || 1))}
-          disabled={!advancedLoadEnabled || !stressMode || !showLoadOptions}
-        />
-      </label>
-      <label className="field">
-        <span className="field-label">Stress max duration (s)</span>
-        <input
-          className="field-input"
-          type="number"
-          value={stressMaxDuration}
-          min={1}
-          onChange={e => setStressMaxDuration(Math.max(1, Number(e.target.value) || 1))}
-          disabled={!advancedLoadEnabled || !stressMode || !showLoadOptions}
-        />
-      </label>
-      <label className="field">
-        <span className="field-label">Schedule at (ISO)</span>
-        <input
-          className="field-input"
-          type="datetime-local"
-          placeholder="2026-02-19T10:00"
-          value={scheduleAt}
-          onChange={e => setScheduleAt(e.target.value)}
-          disabled={!advancedLoadEnabled || !scheduleEnabled}
-        />
-        <span className="text-muted" style={{ fontSize: 'var(--font-size-tiny)' }}>Uses local time, converted to UTC.</span>
-      </label>
-      <label className="field">
-        <span className="field-label">Schedule cron</span>
-        <input
-          className="field-input"
-          type="text"
-          placeholder="0 9 * * 1-5"
-          value={scheduleCron}
-          onChange={e => setScheduleCron(e.target.value)}
-          disabled={!advancedLoadEnabled || !scheduleEnabled}
-        />
-        <span className="text-muted" style={{ fontSize: 'var(--font-size-tiny)' }}>Runs on backend schedule (cron syntax).</span>
-      </label>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input type="checkbox" checked={slaMonitoring} onChange={e => setSlaMonitoring(e.target.checked)} disabled={!advancedLoadEnabled} />
-        SLA monitoring mode
-      </label>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input type="checkbox" checked={autoFailOnThreshold} onChange={e => setAutoFailOnThreshold(e.target.checked)} disabled={!advancedLoadEnabled} />
-        Auto-fail on threshold breach
-      </label>
-      <label className="field">
-        <span className="field-label">SLA P95 max (ms)</span>
-        <input
-          className="field-input"
-          type="number"
-          value={slaP95Ms}
-          min={1}
-          onChange={e => setSlaP95Ms(Math.max(1, Number(e.target.value) || 1))}
-          disabled={!advancedLoadEnabled || !slaMonitoring}
-        />
-      </label>
-      <label className="field">
-        <span className="field-label">SLA error % max</span>
-        <input
-          className="field-input"
-          type="number"
-          value={slaErrorPct}
-          min={0}
-          step={0.1}
-          onChange={e => setSlaErrorPct(Math.max(0, Number(e.target.value) || 0))}
-          disabled={!advancedLoadEnabled || !slaMonitoring}
-        />
-      </label>
-    </div>
-
-    <div style={{ marginTop: 24, display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: 16 }}>
-      <div style={{ gridColumn: '1 / -1' }}>
-        <h4 className="section-title" style={{ margin: 0, fontSize: 'var(--font-size-small)' }}>Advanced security pack</h4>
-        <p className="text-muted" style={{ marginTop: 4, fontSize: 'var(--font-size-tiny)' }}>
-          Active scanning, injection detection, fuzzing, dependency CVE scan.
-        </p>
-      </div>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input type="checkbox" checked={advancedSecurityEnabled} onChange={e => setAdvancedSecurityEnabled(e.target.checked)} />
-        Enable advanced security
-      </label>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input type="checkbox" checked={securityActiveScan} onChange={e => setSecurityActiveScan(e.target.checked)} disabled={!advancedSecurityEnabled} />
-        Active scanning
-      </label>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input type="checkbox" checked={securityInjectionDetection} onChange={e => setSecurityInjectionDetection(e.target.checked)} disabled={!advancedSecurityEnabled} />
-        Injection detection
-      </label>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input type="checkbox" checked={securityParameterFuzzing} onChange={e => setSecurityParameterFuzzing(e.target.checked)} disabled={!advancedSecurityEnabled} />
-        Parameter fuzzing
-      </label>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input type="checkbox" checked={securityDependencyCveScan} onChange={e => setSecurityDependencyCveScan(e.target.checked)} disabled={!advancedSecurityEnabled} />
-        Dependency CVE scan
-      </label>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input type="checkbox" checked={securityTlsValidation} onChange={e => setSecurityTlsValidation(e.target.checked)} disabled={!advancedSecurityEnabled} />
-        TLS certificate validation
-      </label>
-    </div>
+    <AdvancedLoadPack value={advancedLoad} onChange={setAdvancedLoad} canSchedule={scope === 'collection'} />
+    <AdvancedSecurityPack value={advancedSecurity} onChange={setAdvancedSecurity} />
 
     <div style={{ marginTop: 16 }}>
       <div className="progress-bar">

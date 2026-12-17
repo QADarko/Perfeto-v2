@@ -17,6 +17,8 @@ export interface CollectionListSectionProps {
   onSubmitRename: () => void;
   onDeleteClick: (groupName: string) => void;
   deleting: string | null;
+  onBuild: () => void;
+  onAddRequests: (groupName: string) => void;
 }
 
 export const CollectionListSection: React.FC<CollectionListSectionProps> = ({
@@ -29,6 +31,8 @@ export const CollectionListSection: React.FC<CollectionListSectionProps> = ({
   onSubmitRename,
   onDeleteClick,
   deleting,
+  onBuild,
+  onAddRequests,
 }) => (
   <>
     <section className="dashboard-welcome">
@@ -40,7 +44,10 @@ export const CollectionListSection: React.FC<CollectionListSectionProps> = ({
 
     {collections.length > 0 && (
       <Card style={{ marginBottom: 24 }}>
-        <h3 className="section-title" style={{ marginTop: 0 }}>Collections</h3>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 8 }}>
+          <h3 className="section-title" style={{ margin: 0 }}>Collections</h3>
+          <Button type="button" variant="primary" onClick={onBuild}>New from existing requests</Button>
+        </div>
         <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
           {collections.map(col => (
             <li
@@ -73,6 +80,7 @@ export const CollectionListSection: React.FC<CollectionListSectionProps> = ({
                   <span style={{ color: 'var(--color-text-muted)', fontSize: 'var(--font-size-small)' }}>
                     ({col.requests.length} requests)
                   </span>
+                  <Button type="button" variant="ghost" size="small" onClick={() => onAddRequests(col.name)}>Add existing requests</Button>
                   <Button type="button" variant="ghost" size="small" onClick={() => onStartRename(col.name)}>Rename</Button>
                   <Button
                     type="button"

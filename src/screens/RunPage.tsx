@@ -1,11 +1,35 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { useLocation } from 'react-router-dom';
 import { API_BASE_URL, useAuthenticatedFetch } from '../context/AuthContext';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { useToast } from '../context/ToastContext';
-import { RunConfigPanel, RUN_MODES, MODES_INCLUDE_LOAD, parseMethod, type HttpMethod } from '../components/run/RunConfigPanel';
+import { RunConfigPanel, RUN_MODES } from '../components/run/RunConfigPanel';
+import {
+  addTestType,
+  buildRunOptions,
+  describeRun,
+  findOptionError,
+  isScheduled,
+  modeIncludes,
+  type AdvancedLoad,
+  type AdvancedSecurity,
+} from '../components/run/runOptions';
+import {
+  apiErrorMessage,
+  buildManualRequest,
+  findMissingVariables,
+  findVariables,
+  loadVariables,
+  parseMethod,
+  saveVariables,
+  splitSavedHeaders,
+  type BodyContentType,
+  type HeaderRow,
+  type HttpMethod,
+  type SentRequestBody,
+} from '../components/run/manualRequest';
 import { RunResponseSection } from '../components/run/RunResponseSection';
-import type { RunResponse, RunPageState, RunMode } from '../types/api';
+import { isRunPayloadScheduled, type RunResponse, type RunPageState, type RunMode } from '../types/api';
 
 function getRunPageState(state: unknown): RunPageState {
   if (state && typeof state === 'object' && !Array.isArray(state)) {
@@ -14,6 +38,8 @@ function getRunPageState(state: unknown): RunPageState {
       initialScope: s.initialScope === 'single' ? 'single' : s.initialScope === 'collection' ? 'collection' : undefined,
       initialUrl: typeof s.initialUrl === 'string' ? s.initialUrl : undefined,
       initialMethod: typeof s.initialMethod === 'string' ? s.initialMethod : undefined,
+      initialNamePath: typeof s.initialNamePath === 'string' ? s.initialNamePath : undefined,
+      initialWorkspaceId: typeof s.initialWorkspaceId === 'string' ? s.initialWorkspaceId : undefined,
       initialMode: RUN_MODES.includes(s.initialMode as RunMode) ? (s.initialMode as RunMode) : undefined,
       initialCollectionName: typeof s.initialCollectionName === 'string' ? s.initialCollectionName : undefined,
     };
@@ -37,6 +63,11 @@ export const RunPage: React.FC = () => {
   const [scope, setScope] = useState<'collection' | 'single'>(initialScope);
   const [requestUrl, setRequestUrl] = useState(initialUrl);
   const [requestMethod, setRequestMethod] = useState<HttpMethod>(initialMethod);
+  const [requestBody, setRequestBody] = useState('');
+  const [bodyContentType, setBodyContentType] = useState<BodyContentType>('application/json');
+  const [requestHeaders, setRequestHeaders] = useState<HeaderRow[]>([]);
+  const [loadingSaved, setLoadingSaved] = useState(false);
+  const [sentRequest, setSentRequest] = useState<SentRequestBody>({});
   const [collectionName, setCollectionName] = useState<string>(initialCollection ?? '');
   const [vus, setVus] = useState<number>(5);
   const [duration, setDuration] = useState<number>(5);
@@ -45,47 +76,58 @@ export const RunPage: React.FC = () => {
   const [lastResult, setLastResult] = useState<RunResponse | null>(null);
   const [previousResult, setPreviousResult] = useState<RunResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [mode, setMode] = useState<RunMode>(initialMode);
-  const [advancedLoadEnabled, setAdvancedLoadEnabled] = useState(false);
-  const [loadNodes, setLoadNodes] = useState(2);
-  const [scheduleEnabled, setScheduleEnabled] = useState(false);
-  const [scheduleAt, setScheduleAt] = useState('');
-  const [scheduleCron, setScheduleCron] = useState('');
-  const [autoFailOnThreshold, setAutoFailOnThreshold] = useState(false);
-  const [slaMonitoring, setSlaMonitoring] = useState(false);
-  const [slaP95Ms, setSlaP95Ms] = useState(200);
-  const [slaErrorPct, setSlaErrorPct] = useState(1);
-  const [stageProfile, setStageProfile] = useState('10s:5, 30s:50');
-  const [spikeMode, setSpikeMode] = useState(false);
-  const [stressMode, setStressMode] = useState(false);
-  const [stressErrorRate, setStressErrorRate] = useState(2);
-  const [stressStepVus, setStressStepVus] = useState(10);
-  const [stressStepDuration, setStressStepDuration] = useState(10);
-  const [stressMaxDuration, setStressMaxDuration] = useState(120);
-  const [advancedSecurityEnabled, setAdvancedSecurityEnabled] = useState(false);
-  const [securityActiveScan, setSecurityActiveScan] = useState(false);
-  const [securityInjectionDetection, setSecurityInjectionDetection] = useState(false);
-  const [securityParameterFuzzing, setSecurityParameterFuzzing] = useState(false);
-  const [securityDependencyCveScan, setSecurityDependencyCveScan] = useState(false);
-  const [securityTlsValidation, setSecurityTlsValidation] = useState(false);
+  const [mode, setModeState] = useState<RunMode>(initialMode);
+  const [advancedLoad, setAdvancedLoadState] = useState<AdvancedLoad>({
+    enabled: false,
+    stagesMode: false,
+    stageProfile: '10s:5, 30s:20',
+    stressMode: false,
+    stressErrorRate: 2,
+    stressStepVus: 5,
+    stressStepDuration: 10,
+    stressMaxDuration: 60,
+    slaMonitoring: false,
+    slaP95Ms: 200,
+    slaErrorPct: 1,
+    autoFail: false,
+    scheduleEnabled: false,
+    scheduleAt: '',
+    scheduleCron: '',
+  });
+  const [advancedSecurity, setAdvancedSecurityState] = useState<AdvancedSecurity>({
+    enabled: false,
+    activeScan: false,
+    injectionDetection: false,
+    parameterFuzzing: false,
+    dependencyScan: false,
+    tlsValidation: false,
+    includeWrites: false,
+  });
 
+  // An advanced pack belongs to its test type: switching it on adds the test, and removing the test switches it off.
+  const setAdvancedLoad = (next: AdvancedLoad) => {
+    setAdvancedLoadState(next);
+    if (next.enabled) setModeState(m => addTestType(m, 'load'));
+  };
+  const setAdvancedSecurity = (next: AdvancedSecurity) => {
+    setAdvancedSecurityState(next);
+    if (next.enabled) setModeState(m => addTestType(m, 'security'));
+  };
+  // Permission to change data is given for one target at a time.
   useEffect(() => {
-    if (autoFailOnThreshold && !slaMonitoring) {
-      setSlaMonitoring(true);
-    }
-  }, [autoFailOnThreshold, slaMonitoring]);
-
-  useEffect(() => {
-    if (!scheduleEnabled) {
-      setScheduleAt('');
-      setScheduleCron('');
-    }
-  }, [scheduleEnabled]);
+    setAdvancedSecurityState(v => (v.includeWrites ? { ...v, includeWrites: false } : v));
+  }, [scope, collectionName, requestUrl, requestMethod, currentWorkspace?.id, currentEnvironment]);
+  const setMode = useCallback((next: RunMode) => {
+    setModeState(next);
+    if (!modeIncludes(next, 'load')) setAdvancedLoadState(v => ({ ...v, enabled: false }));
+    if (!modeIncludes(next, 'security')) setAdvancedSecurityState(v => ({ ...v, enabled: false }));
+  }, []);
   const authFetch = useAuthenticatedFetch();
   const { addToast } = useToast();
 
   const collectionOptions = useMemo(() => collections.map(c => c.name), [collections]);
-  const showLoadOptions = MODES_INCLUDE_LOAD.includes(mode);
+  const showLoadOptions = modeIncludes(mode, 'load');
+  const runOptions = { mode, vus, duration, rampUp: rampUpSeconds, load: advancedLoad, security: advancedSecurity };
 
   useEffect(() => {
     if (scope === 'collection' && collectionOptions.length > 0 && !collectionOptions.includes(collectionName)) {
@@ -98,96 +140,101 @@ export const RunPage: React.FC = () => {
     setError(null);
   }, [mode, scope, collectionName]);
 
+  // Opening a saved request, also while already on this page, replaces the whole manual request.
+  useEffect(() => {
+    if (state.initialScope !== 'single' || state.initialUrl === undefined) return;
+    setScope('single');
+    setRequestUrl(state.initialUrl);
+    setRequestMethod(parseMethod(state.initialMethod));
+    if (state.initialMode) setMode(state.initialMode);
+    setRequestBody('');
+    setBodyContentType('application/json');
+    setRequestHeaders([]);
+    setLastResult(null);
+    setPreviousResult(null);
+    setError(null);
+    if (!state.initialNamePath) return;
+
+    let cancelled = false;
+    setLoadingSaved(true);
+    const query = new URLSearchParams({
+      name_path: state.initialNamePath,
+      workspace_id: state.initialWorkspaceId ?? 'default',
+    });
+    authFetch(`${API_BASE_URL}/api/collections/request?${query}`)
+      .then(async res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const saved = (await res.json()) as { headers?: Record<string, string>; body?: string | null };
+        if (cancelled) return;
+        const { contentType, headers } = splitSavedHeaders(saved.headers ?? {});
+        setBodyContentType(contentType);
+        setRequestHeaders(headers);
+        setRequestBody(saved.body ?? '');
+      })
+      .catch(() => {
+        if (!cancelled) setError('Could not load the headers and body of the saved request.');
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingSaved(false);
+      });
+    return () => {
+      cancelled = true;
+      setLoadingSaved(false);
+    };
+  }, [state, authFetch, setMode]);
+
+  const workspaceId = currentWorkspace?.id ?? 'default';
+  const [variables, setVariables] = useState<Record<string, string>>({});
+  useEffect(() => {
+    setVariables(loadVariables(workspaceId, currentEnvironment));
+  }, [workspaceId, currentEnvironment]);
+  const setVariable = (name: string, value: string) => {
+    const next = { ...variables, [name]: value };
+    setVariables(next);
+    saveVariables(workspaceId, currentEnvironment, next);
+  };
+
+  const manualRequest = {
+    url: requestUrl,
+    method: requestMethod,
+    headers: requestHeaders,
+    contentType: bodyContentType,
+    body: requestBody,
+  };
+  const variableNames = findVariables(manualRequest);
+
   const startRun = async () => {
-    if (running) return;
+    if (running || loadingSaved) return;
     setLastResult(null);
     setError(null);
+    const manual = scope === 'single' ? buildManualRequest(manualRequest, variables) : null;
+    // Never send a literal {{password}} and the like: the target would treat it as a real value.
+    const missing = manual ? findMissingVariables(manualRequest, variables) : [];
+    if (missing.length) {
+      setError(`Enter a value for ${missing.join(', ')} to run this request.`);
+      return;
+    }
+    const optionError = findOptionError(runOptions, scope);
+    if (optionError) {
+      setError(optionError);
+      return;
+    }
     setRunning(true);
-    setProgress(0);
+    setProgress(15);
 
     try {
-      if (advancedLoadEnabled && !showLoadOptions) {
-        setError('Advanced load options require a load-enabled mode.');
-        setRunning(false);
-        return;
-      }
-      if (advancedSecurityEnabled && !(mode.includes('security'))) {
-        setError('Advanced security options require a security-enabled mode.');
-        setRunning(false);
-        return;
-      }
-      if (advancedLoadEnabled && spikeMode && stressMode) {
-        setError('Choose either spike/stages mode or stress mode, not both.');
-        setRunning(false);
-        return;
-      }
-      if (advancedLoadEnabled && spikeMode && !stageProfile.trim()) {
-        setError('Stage profile is required for spike/stages mode.');
-        setRunning(false);
-        return;
-      }
-      if (advancedLoadEnabled && scheduleEnabled && scheduleAt.trim() && scheduleCron.trim()) {
-        setError('Provide either Schedule at or Schedule cron, not both.');
-        setRunning(false);
-        return;
-      }
-      const stages = (advancedLoadEnabled && spikeMode && !stressMode && stageProfile.trim())
-        ? stageProfile.split(',').map(seg => {
-          const part = seg.trim();
-          if (!part) return null;
-          const [durRaw, vusRaw] = part.split(':').map(x => x.trim());
-          const dur = Number((durRaw || '').replace(/s$/i, ''));
-          const vusStage = Number(vusRaw);
-          if (!Number.isFinite(dur) || !Number.isFinite(vusStage)) return null;
-          return { duration_s: Math.max(1, Math.round(dur)), vus: Math.max(1, Math.round(vusStage)) };
-        }).filter(Boolean)
-        : undefined;
-      if (advancedLoadEnabled && spikeMode && (!stages || stages.length === 0)) {
-        setError('Stage profile format invalid. Example: 10s:5, 30s:50');
-        setRunning(false);
-        return;
-      }
-      const scheduleAtValue = advancedLoadEnabled && scheduleEnabled && scheduleAt.trim()
-        ? (() => {
-          const raw = scheduleAt.trim();
-          if (raw.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(raw)) return raw;
-          const d = new Date(raw);
-          if (Number.isNaN(d.getTime())) return raw;
-          return d.toISOString();
-        })()
-        : undefined;
-      setProgress(15);
+      setSentRequest({ headers: manual?.headers, body: manual?.body });
       const body = {
+        ...buildRunOptions(runOptions, scope),
         scope,
-        mode,
         workspace_id: currentWorkspace?.id ?? 'default',
         environment: currentEnvironment || undefined,
         collection_name: scope === 'collection' && collectionName ? collectionName : undefined,
-        url: scope === 'single' ? requestUrl : undefined,
+        url: manual?.url,
         method: scope === 'single' ? requestMethod : undefined,
+        headers: manual?.headers,
+        body: manual?.body,
         timeout,
-        vus: showLoadOptions ? vus : undefined,
-        duration: showLoadOptions ? duration : undefined,
-        ramp_up_s: showLoadOptions && rampUpSeconds > 0 ? rampUpSeconds : undefined,
-        load_nodes: advancedLoadEnabled ? loadNodes : undefined,
-        schedule_at: scheduleAtValue,
-        schedule_cron: advancedLoadEnabled && scheduleEnabled && scheduleCron.trim() ? scheduleCron.trim() : undefined,
-        auto_fail_on_threshold: advancedLoadEnabled ? autoFailOnThreshold : undefined,
-        sla_monitoring: advancedLoadEnabled ? slaMonitoring : undefined,
-        sla_p95_ms_max: advancedLoadEnabled && slaMonitoring ? slaP95Ms : undefined,
-        sla_error_pct_max: advancedLoadEnabled && slaMonitoring ? slaErrorPct : undefined,
-        stages: stages && stages.length ? stages : undefined,
-        spike_mode: advancedLoadEnabled ? spikeMode : undefined,
-        stress_mode: advancedLoadEnabled ? stressMode : undefined,
-        stress_error_rate_pct: advancedLoadEnabled && stressMode ? stressErrorRate : undefined,
-        stress_step_vus: advancedLoadEnabled && stressMode ? stressStepVus : undefined,
-        stress_step_duration_s: advancedLoadEnabled && stressMode ? stressStepDuration : undefined,
-        stress_max_duration_s: advancedLoadEnabled && stressMode ? stressMaxDuration : undefined,
-        security_active_scan: advancedSecurityEnabled ? securityActiveScan : undefined,
-        security_injection_detection: advancedSecurityEnabled ? securityInjectionDetection : undefined,
-        security_parameter_fuzzing: advancedSecurityEnabled ? securityParameterFuzzing : undefined,
-        security_dependency_cve_scan: advancedSecurityEnabled ? securityDependencyCveScan : undefined,
-        security_tls_validation: advancedSecurityEnabled ? securityTlsValidation : undefined,
       };
       const res = await authFetch(`${API_BASE_URL}/api/run`, {
         method: 'POST',
@@ -198,14 +245,15 @@ export const RunPage: React.FC = () => {
       setProgress(90);
 
       if (!res.ok) {
-        const msg = typeof (raw as { detail?: string }).detail === 'string' ? (raw as { detail: string }).detail : 'Run failed.';
+        const msg = apiErrorMessage((raw as { detail?: unknown }).detail, 'Run failed.');
         setError(msg);
         setLastResult(null);
       } else {
         setPreviousResult(lastResult);
         setLastResult(raw as RunResponse);
         const status = (raw as RunResponse).ui_status;
-        addToast(status === 'passed' ? 'Run completed successfully' : status === 'warning' ? 'Run completed with warnings' : 'Run completed with failures', status === 'passed' ? 'success' : status === 'warning' ? 'info' : 'error');
+        if (isRunPayloadScheduled((raw as RunResponse).payload)) addToast('Schedule saved', 'success');
+        else addToast(status === 'passed' ? 'Run completed successfully' : status === 'warning' ? 'Run completed with warnings' : 'Run completed with failures', status === 'passed' ? 'success' : status === 'warning' ? 'info' : 'error');
       }
     } catch (e: unknown) {
       const message = e instanceof Error ? e.message : 'Network error.';
@@ -237,6 +285,15 @@ export const RunPage: React.FC = () => {
           setRequestUrl={setRequestUrl}
           requestMethod={requestMethod}
           setRequestMethod={setRequestMethod}
+          requestBody={requestBody}
+          setRequestBody={setRequestBody}
+          bodyContentType={bodyContentType}
+          setBodyContentType={setBodyContentType}
+          requestHeaders={requestHeaders}
+          setRequestHeaders={setRequestHeaders}
+          variableNames={variableNames}
+          variables={variables}
+          setVariable={setVariable}
           collectionName={collectionName}
           setCollectionName={setCollectionName}
           collectionOptions={collectionOptions}
@@ -254,52 +311,14 @@ export const RunPage: React.FC = () => {
           runStatus={runStatus}
           progress={progress}
           onRun={startRun}
-          running={running}
+          running={running || loadingSaved}
           currentEnvironment={currentEnvironment}
-          advancedLoadEnabled={advancedLoadEnabled}
-          setAdvancedLoadEnabled={setAdvancedLoadEnabled}
-          loadNodes={loadNodes}
-          setLoadNodes={setLoadNodes}
-          scheduleEnabled={scheduleEnabled}
-          setScheduleEnabled={setScheduleEnabled}
-          scheduleAt={scheduleAt}
-          setScheduleAt={setScheduleAt}
-          scheduleCron={scheduleCron}
-          setScheduleCron={setScheduleCron}
-          autoFailOnThreshold={autoFailOnThreshold}
-          setAutoFailOnThreshold={setAutoFailOnThreshold}
-          slaMonitoring={slaMonitoring}
-          setSlaMonitoring={setSlaMonitoring}
-          slaP95Ms={slaP95Ms}
-          setSlaP95Ms={setSlaP95Ms}
-          slaErrorPct={slaErrorPct}
-          setSlaErrorPct={setSlaErrorPct}
-          stageProfile={stageProfile}
-          setStageProfile={setStageProfile}
-          spikeMode={spikeMode}
-          setSpikeMode={setSpikeMode}
-          stressMode={stressMode}
-          setStressMode={setStressMode}
-          stressErrorRate={stressErrorRate}
-          setStressErrorRate={setStressErrorRate}
-          stressStepVus={stressStepVus}
-          setStressStepVus={setStressStepVus}
-          stressStepDuration={stressStepDuration}
-          setStressStepDuration={setStressStepDuration}
-          stressMaxDuration={stressMaxDuration}
-          setStressMaxDuration={setStressMaxDuration}
-          advancedSecurityEnabled={advancedSecurityEnabled}
-          setAdvancedSecurityEnabled={setAdvancedSecurityEnabled}
-          securityActiveScan={securityActiveScan}
-          setSecurityActiveScan={setSecurityActiveScan}
-          securityInjectionDetection={securityInjectionDetection}
-          setSecurityInjectionDetection={setSecurityInjectionDetection}
-          securityParameterFuzzing={securityParameterFuzzing}
-          setSecurityParameterFuzzing={setSecurityParameterFuzzing}
-          securityDependencyCveScan={securityDependencyCveScan}
-          setSecurityDependencyCveScan={setSecurityDependencyCveScan}
-          securityTlsValidation={securityTlsValidation}
-          setSecurityTlsValidation={setSecurityTlsValidation}
+          advancedLoad={advancedLoad}
+          setAdvancedLoad={setAdvancedLoad}
+          advancedSecurity={advancedSecurity}
+          setAdvancedSecurity={setAdvancedSecurity}
+          plan={describeRun(runOptions, scope === 'single' ? requestMethod : null)}
+          scheduled={isScheduled(runOptions, scope)}
         />
         <RunResponseSection
           error={error}
@@ -313,6 +332,7 @@ export const RunPage: React.FC = () => {
           duration={duration}
           requestUrl={requestUrl}
           requestMethod={requestMethod}
+          sentRequest={sentRequest}
           currentEnvironment={currentEnvironment}
           onRetry={startRun}
           running={running}

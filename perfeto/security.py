@@ -3,9 +3,6 @@ from __future__ import annotations
 
 import base64
 import json
-import os
-import socket
-import ssl
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -40,6 +37,9 @@ VERBOSE_ERROR_PATTERNS = [
     re.compile(r"(?i)stack\s*trace|traceback|exception\s+in|at\s+\w+\.\w+\s*\("),
     re.compile(r"(?i)debug\s*(mode|info|trace)|php\s*notice|warning:\s*.+in\s+.+on\s+line"),
 ]
+
+
+SCANNED_BODY_CHARS = 2000
 
 
 def posture_signals_from_headers(
@@ -154,19 +154,12 @@ def verbose_error_detected(status: Optional[int], body: Optional[str]) -> bool:
 
 
 def security_scan_from_results(functional_run: Dict[str, Any], advanced: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Inspect functional results. `advanced` is the outcome of probes.run_advanced_checks, if any were selected."""
     started = now_iso()
     items = functional_run.get("results", [])
     findings = []
-    advanced = advanced or {}
-    advanced_enabled = any(bool(v) for v in advanced.values())
+    advanced_findings = [f for check in (advanced or {}).values() for f in check["findings"]]
 
-    injection_patterns = [
-        re.compile(r"(?i)sql syntax|sqlite error|mysql|postgres|ora-\d+|syntax error at or near"),
-        re.compile(r"(?i)unclosed quotation mark|quoted string not properly terminated"),
-    ]
-    injection_findings: List[Dict[str, Any]] = []
-    fuzz_params: Dict[str, int] = {}
-    active_findings: List[Dict[str, Any]] = []
     owasp_counts: Dict[str, int] = {}
 
     def add_owasp(tag: str) -> None:
@@ -188,48 +181,20 @@ def security_scan_from_results(functional_run: Dict[str, Any], advanced: Optiona
         jwt = entry.get("jwt_validation") or {}
         if jwt.get("jwt_invalid") or jwt.get("jwt_expired"):
             tags.append("A07")
-        inj = entry.get("injection_detection")
-        if inj:
-            tags.append("A03")
-        tls = entry.get("tls") or {}
-        if tls.get("expired") is True or tls.get("valid") is False:
-            tags.append("A02")
+        tags.extend(f["owasp"] for f in advanced_findings if f["url"] == entry["url"])
         return sorted(set(tags))
-
-    def tls_check(url: str) -> Optional[Dict[str, Any]]:
-        if not url.lower().startswith("https://"):
-            return None
-        try:
-            host_port = url.split("://", 1)[1].split("/", 1)[0]
-            if ":" in host_port:
-                host, port_str = host_port.split(":", 1)
-                port = int(port_str)
-            else:
-                host, port = host_port, 443
-            ctx = ssl.create_default_context()
-            with socket.create_connection((host, port), timeout=4) as sock:
-                with ctx.wrap_socket(sock, server_hostname=host) as ssock:
-                    cert = ssock.getpeercert()
-            not_after = cert.get("notAfter")
-            if not_after:
-                exp = ssl.cert_time_to_seconds(not_after)
-                days = int((exp - time.time()) / 86400)
-                expired = days < 0
-            else:
-                days = None
-                expired = False
-            return {"valid": True, "expired": expired, "days_remaining": days}
-        except Exception:
-            return {"valid": False, "expired": False, "days_remaining": None}
 
     for r in items:
         url = r.get("url") or ""
         headers = r.get("response_headers") or {}
-        body_preview = r.get("body_preview")
+        # The checks below skip long bodies, so scan the start of the body however much was saved.
+        body_preview = (r.get("body_preview") or "")[:SCANNED_BODY_CHARS] or None
         missing = [h for h in SEC_HEADERS if h not in headers]
         entry = {
             "name_path": r.get("name_path"),
             "url": url,
+            "status": r.get("status"),
+            "error": r.get("error"),
             "https": url.lower().startswith("https://"),
             "missing_headers": missing,
             "present_headers": {h: headers.get(h) for h in SEC_HEADERS if h in headers},
@@ -242,38 +207,7 @@ def security_scan_from_results(functional_run: Dict[str, Any], advanced: Optiona
         jwt_check = validate_jwt_in_body(body_preview)
         if jwt_check:
             entry["jwt_validation"] = jwt_check
-        if advanced.get("tls_validation"):
-            entry["tls"] = tls_check(url)
         findings.append(entry)
-
-        if advanced.get("injection_detection") and body_preview:
-            for pat in injection_patterns:
-                if pat.search(body_preview):
-                    injection_findings.append({
-                        "name_path": r.get("name_path"),
-                        "url": url,
-                        "pattern": pat.pattern,
-                    })
-                    entry["injection_detection"] = True
-                    break
-        if advanced.get("parameter_fuzzing") and "?" in url:
-            try:
-                query = url.split("?", 1)[1]
-                for part in query.split("&"):
-                    if "=" in part:
-                        key = part.split("=", 1)[0].strip()
-                        if key:
-                            fuzz_params[key] = fuzz_params.get(key, 0) + 1
-            except Exception:
-                pass
-        if advanced.get("active_scan"):
-            status = r.get("status")
-            if status and int(status) >= 500:
-                active_findings.append({
-                    "name_path": r.get("name_path"),
-                    "url": url,
-                    "status": status,
-                })
 
         entry["owasp"] = owasp_tags_for_entry(entry)
         for tag in entry["owasp"]:
@@ -294,48 +228,7 @@ def security_scan_from_results(functional_run: Dict[str, Any], advanced: Optiona
     }
     if owasp_counts:
         out["owasp_summary"] = [{"tag": k, "count": v} for k, v in sorted(owasp_counts.items())]
-    if advanced_enabled:
-        out["advanced"] = {
-            "active_scan": {
-                "enabled": bool(advanced.get("active_scan")),
-                "findings": active_findings,
-            },
-            "injection_detection": {
-                "enabled": bool(advanced.get("injection_detection")),
-                "findings": injection_findings,
-            },
-            "parameter_fuzzing": {
-                "enabled": bool(advanced.get("parameter_fuzzing")),
-                "params": [{"name": k, "count": v} for k, v in sorted(fuzz_params.items(), key=lambda x: -x[1])],
-                "total_params": sum(fuzz_params.values()),
-            },
-            "tls_validation": {
-                "enabled": bool(advanced.get("tls_validation")),
-            },
-        }
-        if advanced.get("dependency_cve_scan"):
-            py_deps = 0
-            node_deps = 0
-            try:
-                if os.path.isfile("requirements.txt"):
-                    with open("requirements.txt", "r", encoding="utf-8") as f:
-                        py_deps = sum(1 for line in f if line.strip() and not line.strip().startswith("#"))
-            except Exception:
-                pass
-            try:
-                if os.path.isfile("package-lock.json"):
-                    with open("package-lock.json", "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                        node_deps = len((data.get("dependencies") or {}).keys())
-            except Exception:
-                pass
-            out["advanced"]["dependency_cve_scan"] = {
-                "enabled": True,
-                "python_deps": py_deps,
-                "node_deps": node_deps,
-                "cves_found": 0,
-                "note": "CVE database not configured; no CVEs reported.",
-            }
-        else:
-            out["advanced"]["dependency_cve_scan"] = {"enabled": False, "cves_found": 0}
+    if advanced:
+        out["advanced"] = advanced
+        out["advanced_issues"] = len(advanced_findings)
     return out

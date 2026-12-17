@@ -85,7 +85,6 @@ export interface LoadRunPayload {
   p90_ms?: number;
   p95_ms?: number;
   p99_ms?: number;
-  load_nodes?: number;
   stages?: Array<{ index: number; vus: number; duration_s: number; samples: number; failed: number; error_rate_pct: number }>;
   stress?: { enabled: boolean; error_rate_pct?: number | null; stopped_early?: boolean };
   sla?: {
@@ -108,18 +107,37 @@ export interface SecurityRunPayload {
   https_ok?: number;
   weak_or_missing?: number;
   findings?: SecurityFinding[];
-  advanced?: {
-    active_scan?: { enabled: boolean; findings?: Array<{ name_path?: string; url?: string; status?: number | null }> };
-    injection_detection?: { enabled: boolean; findings?: Array<{ name_path?: string; url?: string; pattern?: string }> };
-    parameter_fuzzing?: { enabled: boolean; params?: Array<{ name: string; count: number }>; total_params?: number };
-    dependency_cve_scan?: { enabled: boolean; python_deps?: number; node_deps?: number; cves_found?: number; note?: string };
-    tls_validation?: { enabled: boolean };
-  };
+  /** Issues found by all advanced checks together. */
+  advanced_issues?: number;
+  advanced?: Partial<Record<AdvancedCheckName, AdvancedCheck>>;
   owasp_summary?: Array<{ tag: string; count: number }>;
+}
+
+export type AdvancedCheckName =
+  | 'active_scan'
+  | 'injection_detection'
+  | 'parameter_fuzzing'
+  | 'tls_validation'
+  | 'dependency_cve_scan';
+
+export interface AdvancedCheck {
+  enabled: boolean;
+  findings?: Array<{ name_path?: string; url?: string; title?: string; detail?: string | null; owasp?: string }>;
+  note?: string | null;
+  /** Checks that send extra requests. */
+  requests_sent?: number;
+  checked?: string[];
+  skipped?: Array<{ name_path: string; reason: string }>;
+  /** TLS validation. */
+  hosts?: Array<{ host: string; valid: boolean | null; expired: boolean; days_remaining: number | null; error: string | null }>;
+  /** Visible software versions. */
+  software?: string[];
 }
 
 export interface SecurityFinding {
   name_path: string;
+  status?: number | null;
+  error?: string | null;
   https: boolean;
   https_ok?: boolean; // legacy
   missing_headers?: string[];
@@ -159,6 +177,9 @@ export interface RunPageState {
   initialScope?: 'collection' | 'single';
   initialUrl?: string;
   initialMethod?: string;
+  /** Saved request to load headers and body from, and the workspace it belongs to. */
+  initialNamePath?: string;
+  initialWorkspaceId?: string;
   initialMode?: RunMode;
   initialCollectionName?: string;
 }

@@ -35,7 +35,7 @@ export function payloadToResponseView(
   return null;
 }
 
-function resultToResponseView(
+export function resultToResponseView(
   r: FunctionalResult,
   requestUrl?: string,
   requestMethod?: string

@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+import urllib.parse
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import Body, Depends, FastAPI, HTTPException, UploadFile, File, Request, Response, Query
@@ -15,6 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field, HttpUrl
 
+import copy
 import dataclasses
 import perfeto
 
@@ -93,7 +95,7 @@ def _get_allowed_load_domains() -> Optional[List[str]]:
     """None = allow all (env not set). Non-empty list = only these hosts allowed."""
     global _ALLOWED_LOAD_DOMAINS
     if _ALLOWED_LOAD_DOMAINS is not None:
-        return _ALLOWED_LOAD_DOMAINS
+        return _ALLOWED_LOAD_DOMAINS or None  # [] is the "env not set" sentinel
     raw = os.environ.get("PERFETO_ALLOWED_LOAD_DOMAINS", "").strip()
     if not raw:
         _ALLOWED_LOAD_DOMAINS = []  # sentinel: env not set, allow all
@@ -164,6 +166,8 @@ class RunRequest(BaseModel):
     collection_name: Optional[str] = Field(None, max_length=256)
     url: Optional[HttpUrl] = None
     method: Optional[str] = None
+    headers: Optional[Dict[str, str]] = None  # scope="single" only
+    body: Optional[str] = Field(None, max_length=512_000)  # scope="single" only; set Content-Type in headers
     timeout: int = Field(perfeto.DEFAULT_TIMEOUT_S, ge=1, le=300)  # 1–300 s
     vus: Optional[int] = Field(None, ge=1, le=perfeto.MAX_VUS_CAP)
     duration: Optional[int] = Field(None, ge=1, le=600)  # 1–600 s (10 min cap)
@@ -177,6 +181,21 @@ class RunRequest(BaseModel):
     thresholds: Optional[Dict[str, Any]] = None  # p95_ms_max, p99_ms_max, avg_ms_max, error_rate_pct_max, rps_min, per_endpoint[]
     sla_p95_ms_max: Optional[int] = None
     sla_error_pct_max: Optional[float] = None
+    stress_mode: bool = False
+    stress_error_rate_pct: Optional[float] = Field(None, ge=0, le=100)  # stop when a step has more errors
+    stress_step_vus: Optional[int] = Field(None, ge=1, le=perfeto.MAX_VUS_CAP)
+    stress_step_duration_s: Optional[int] = Field(None, ge=1, le=600)
+    stress_max_duration_s: Optional[int] = Field(None, ge=1, le=600)
+    security_active_scan: bool = False
+    security_injection_detection: bool = False
+    security_parameter_fuzzing: bool = False
+    security_dependency_cve_scan: bool = False
+    security_tls_validation: bool = False
+    security_include_writes: bool = False  # also send the extra checks with POST, PUT, PATCH and DELETE
+    # When set, POST /api/run creates a schedule instead of running now (scope="collection" only)
+    schedule_at: Optional[str] = Field(None, max_length=64)
+    schedule_cron: Optional[str] = Field(None, max_length=128)
+    schedule_timezone: str = Field("UTC", max_length=64)
 
 
 class RunResponse(BaseModel):
@@ -190,6 +209,7 @@ class RequestSummary(BaseModel):
     name_path: str
     method: str
     url: str
+    copied_from: Optional[str] = None  # name_path of the original, for requests in a collection built from others
 
 
 class RequestDetail(BaseModel):
@@ -199,6 +219,13 @@ class RequestDetail(BaseModel):
     url: str
     headers: Dict[str, str] = {}
     body: Optional[str] = None
+
+
+class BuildCollectionRequest(BaseModel):
+    """Put copies of existing requests in a new collection, or add them to an existing one."""
+    name: str = Field(..., min_length=1, max_length=256)
+    name_paths: List[str] = Field(..., min_length=1, max_length=5000)
+    add_to_existing: bool = False
 
 
 class CreateRequestRequest(BaseModel):
@@ -233,6 +260,7 @@ class ReportSummary(BaseModel):
     finished_at: Optional[str]
     primary_collection: Optional[str]
     status: Optional[str] = None  # "passed" | "failed" | "warning"
+    parts: List[str] = []  # tests in a combined run: "api", "load", "security"
 
 
 class TrendPoint(BaseModel):
@@ -499,20 +527,19 @@ def _run_due_schedules() -> None:
                 continue
             if not backend_db.schedule_trigger_register(email, wid, schedule_id, scheduled_at_utc):
                 continue
-            req = RunRequest(
-                scope="collection",
-                mode=s.get("run_type") or "api",
-                workspace_id=wid,
-                environment=s.get("environment"),
-                collection_name=s.get("collection_name"),
-                url=None,
-                method=None,
-                timeout=perfeto.DEFAULT_TIMEOUT_S,
-                vus=getattr(perfeto, "DEFAULT_VUS", 5),
-                duration=getattr(perfeto, "DEFAULT_DURATION", 30),
-            )
             run_err: Optional[Exception] = None
             try:
+                req = RunRequest(**{
+                    "timeout": perfeto.DEFAULT_TIMEOUT_S,
+                    "vus": getattr(perfeto, "DEFAULT_VUS", 5),
+                    "duration": getattr(perfeto, "DEFAULT_DURATION", 30),
+                    **(s.get("run_options") or {}),
+                    "scope": "collection",
+                    "mode": s.get("run_type") or "api",
+                    "workspace_id": wid,
+                    "environment": s.get("environment"),
+                    "collection_name": s.get("collection_name"),
+                })
                 resp = _run_tests_impl(req, email, "scheduled")
                 resp = _apply_thresholds_and_pass_fail(req, resp)
                 ui_status = resp.ui_status
@@ -1088,10 +1115,31 @@ def _apply_thresholds_and_pass_fail(req: RunRequest, resp: RunResponse) -> RunRe
     )
     payload["quality_gate"] = q
     ui_status = resp.ui_status
-    if req.auto_fail_on_threshold and not q.get("passed", True):
+    # SLA limits on their own were already applied to the load result (perfeto.execution).
+    only_sla = not req.thresholds and (req.sla_p95_ms_max is not None or req.sla_error_pct_max is not None)
+    if req.auto_fail_on_threshold and not only_sla and not q.get("passed", True):
         ui_status = "failed"
+    if payload.get("scores"):
+        payload["scores"].update(quality_gate="PASSED" if q["passed"] else "FAILED", failure_reasons=q["reasons"])
+    _update_saved_run(resp.run_id, payload, ui_status)
     passed = (ui_status == "passed")
     return RunResponse(ui_status=ui_status, payload=payload, run_id=resp.run_id, passed=passed)
+
+
+def _update_saved_run(run_id: Optional[str], payload: Dict[str, Any], ui_status: str) -> None:
+    """The limits are applied after the run was saved: store the final result in its report and run record too."""
+    payload["ui_status"] = ui_status
+    run = backend_db.run_get(run_id) if run_id else None
+    if not run or not run.get("json_path"):
+        return
+    try:
+        perfeto.write_json(run["json_path"], {k: v for k, v in payload.items() if k != "report_id"})
+        if run.get("html_path"):
+            with open(run["html_path"], "w", encoding="utf-8") as f:
+                f.write(perfeto.generate_report(payload))
+        backend_db.run_update(run_id, status=ui_status)
+    except Exception as e:
+        logger.warning("could not update saved report run_id=%s err=%s", run_id, e)
 
 
 def _after_run_export_and_alert(
@@ -1126,6 +1174,8 @@ def run_tests(req: RunRequest, request: Request, email: str = Depends(get_curren
     Throttled: per-user and per-IP hourly limit, daily quota, max 1 concurrent run per user.
     Returns passed=true/false for CLI/CI exit code. Run outcome FAIL when auto_fail_on_threshold and threshold breached.
     """
+    if req.schedule_at or req.schedule_cron:
+        return _schedule_run(req, email)
     _check_run_limits(request, email)
     _record_run_start(request, email)
     resp = _run_tests_impl(req, email, "manual")
@@ -1136,6 +1186,94 @@ def run_tests(req: RunRequest, request: Request, email: str = Depends(get_curren
     report_url = f"{base_url}/reports?selected={report_id}" if report_id else None
     _after_run_export_and_alert(resp, workspace_id, report_url=report_url)
     return resp
+
+
+# Options of a run that are stored with a schedule created from it.
+_RUN_OPTION_FIELDS = {
+    "timeout", "vus", "duration", "ramp_up_s", "stages", "think_time_ms", "think_time_min_ms", "think_time_max_ms",
+    "weights", "auto_fail_on_threshold", "thresholds", "sla_p95_ms_max", "sla_error_pct_max",
+    "stress_mode", "stress_error_rate_pct", "stress_step_vus", "stress_step_duration_s", "stress_max_duration_s",
+    "security_active_scan", "security_injection_detection", "security_parameter_fuzzing",
+    "security_dependency_cve_scan", "security_tls_validation", "security_include_writes",
+}
+
+
+def _schedule_run(req: RunRequest, email: str) -> RunResponse:
+    """Store the run, with all its options, as a schedule."""
+    if req.scope != "collection":
+        # Its headers and body can hold tokens and passwords, which must not be stored.
+        raise HTTPException(status_code=400, detail="Scheduling is only available for collections, not for a manual API test.")
+    _run_options(req)  # reject invalid options now, not when the schedule is due
+    created = _create_schedule(
+        CreateScheduleRequest(
+            workspace_id=req.workspace_id,
+            name=f"{req.collection_name or 'All collections'} ({req.mode})"[:256],
+            run_type=req.mode,
+            collection_name=req.collection_name,
+            environment=req.environment,
+            schedule_cron=req.schedule_cron,
+            schedule_at=req.schedule_at,
+            timezone=req.schedule_timezone,
+        ),
+        email,
+        req.model_dump(include=_RUN_OPTION_FIELDS, exclude_none=True),
+    )
+    return RunResponse(
+        ui_status="passed",
+        payload={
+            "type": "scheduled",
+            "schedule_id": created.id,
+            "schedule_at": req.schedule_at,
+            "schedule_cron": req.schedule_cron,
+            "next_run_at": created.next_run_at,
+        },
+    )
+
+
+def _run_options(req: RunRequest) -> Dict[str, Any]:
+    """Arguments for perfeto.run_selected_tests, within the server's caps."""
+    cap_vus = _cap_vus()
+    if req.vus is not None and req.vus > cap_vus:
+        raise HTTPException(status_code=400, detail=f"vus cannot exceed {cap_vus} (safety cap)")
+    stages = [
+        {k: min(v, cap_vus) if k in ("vus", "start_vus", "end_vus") and isinstance(v, int) else v for k, v in s.items()}
+        for s in req.stages or []
+    ]
+    load_options: Dict[str, Any] = {
+        "ramp_up_s": req.ramp_up_s or 0,
+        "stages": stages or None,
+        "think_time_ms": req.think_time_ms,
+        "think_time_min_ms": req.think_time_min_ms,
+        "think_time_max_ms": req.think_time_max_ms,
+        "weights": req.weights,
+    }
+    if req.stress_mode:
+        load_options["stress"] = {
+            "enabled": True,
+            "error_rate_pct": req.stress_error_rate_pct,
+            "step_vus": req.stress_step_vus,
+            "step_duration_s": req.stress_step_duration_s,
+            "max_duration_s": min(req.stress_max_duration_s or 60, _cap_duration()),
+            "max_vus": cap_vus,
+        }
+    sla = None
+    if req.sla_p95_ms_max is not None or req.sla_error_pct_max is not None:
+        sla = {"p95_ms_max": req.sla_p95_ms_max, "error_pct_max": req.sla_error_pct_max}
+    return {
+        "vus": min(req.vus or 5, cap_vus),
+        "duration_s": min(req.duration or 30, _cap_duration()),
+        "load_options": load_options,
+        "sla": sla,
+        "fail_on_sla_breach": req.auto_fail_on_threshold,
+        "advanced_security": {
+            "active_scan": req.security_active_scan,
+            "injection_detection": req.security_injection_detection,
+            "parameter_fuzzing": req.security_parameter_fuzzing,
+            "dependency_cve_scan": req.security_dependency_cve_scan,
+            "tls_validation": req.security_tls_validation,
+        },
+        "probe_writes": req.security_include_writes,
+    }
 
 
 def _run_tests_impl(req: RunRequest, email: str, run_source: str) -> RunResponse:
@@ -1150,11 +1288,22 @@ def _run_tests_impl(req: RunRequest, email: str, run_source: str) -> RunResponse
                 raise HTTPException(status_code=400, detail="url is required when scope is 'single'")
             _validate_load_domains([str(req.url)])
             method = (req.method or "GET").upper()
+            if req.mode != "api":
+                path = urllib.parse.urlsplit(str(req.url)).path or "/"
+                target = perfeto.RequestDef(
+                    name_path=f"{method} {path}", method=method, url=str(req.url), headers=dict(req.headers or {}), body=req.body
+                )
+                payload, ui_status = perfeto.run_selected_tests(
+                    [target], {}, req.mode, min(req.timeout, _cap_timeout()),
+                    body_chars=perfeto.http.SAVED_BODY_CHARS_SINGLE, **_run_options(req),
+                )
+                payload["request"] = {"method": method, "url": str(req.url)}
+                return _save_run(req, email, run_source, payload, ui_status, str(req.url)[:500])
             result = perfeto.http_request(
                 method=method,
                 url=str(req.url),
-                headers={},
-                body=None,
+                headers=dict(req.headers or {}),
+                body=req.body,
                 timeout_s=req.timeout,
             )
             ui_status: Literal["passed", "failed", "warning"] = "passed" if result.ok else "failed"
@@ -1171,7 +1320,7 @@ def _run_tests_impl(req: RunRequest, email: str, run_source: str) -> RunResponse
                 "elapsed_ms": result.elapsed_ms,
                 "error": result.error,
                 "headers": result.headers,
-                "body_preview": result.body_text[:4000] if result.body_text else "",
+                "body_preview": result.body_text[:perfeto.http.SAVED_BODY_CHARS_SINGLE] if result.body_text else "",
             }
             workspace_id = resolve_workspace_for_user(req.workspace_id, email)
             reports_dir = workspaces.get_reports_dir(workspace_id, email)
@@ -1184,14 +1333,6 @@ def _run_tests_impl(req: RunRequest, email: str, run_source: str) -> RunResponse
 
         # Collection‑based flows use the existing Perfeto runners.
         workspace_id = resolve_workspace_for_user(req.workspace_id, email)
-        cap_vus = _cap_vus()
-        cap_dur = _cap_duration()
-        cap_time = _cap_timeout()
-        if req.vus is not None and req.vus > cap_vus:
-            raise HTTPException(
-                status_code=400,
-                detail=f"vus cannot exceed {cap_vus} (safety cap)",
-            )
         coll_file = workspaces.get_collection_file(workspace_id, email)
         env_file = workspaces.get_env_file(workspace_id, email)
         all_reqs, env, collection_checks = perfeto.load_project_collection_env(
@@ -1213,104 +1354,19 @@ def _run_tests_impl(req: RunRequest, email: str, run_source: str) -> RunResponse
                     status_code=400,
                     detail=f"No requests in collection '{cn}'. Add requests or choose another collection.",
                 )
+        else:
+            # Running everything: copies in built collections would only repeat their originals.
+            stored = (_load_collection_json_optional(workspace_id, email) or {}).get("requests") or []
+            paths = {r.get("name_path") for r in stored}
+            repeated = {r.get("name_path") for r in stored if r.get("copied_from") in paths}
+            all_reqs = [r for r in all_reqs if r.name_path not in repeated]
         collection_urls = [getattr(r, "url", "") for r in all_reqs if getattr(r, "url", None)]
         _validate_load_domains(collection_urls)
-        vus = min(req.vus or 5, cap_vus)
-        duration = min(req.duration or 30, cap_dur)
-        timeout_s = min(req.timeout, cap_time)
-        # Audit: who, targets, params (for audit trail)
-        targets = (req.collection_name or "").strip() if req.scope == "collection" else (str(req.url)[:500] if req.url else None)
-        audit_params = json.dumps({"mode": req.mode, "vus": vus, "duration": duration, "timeout": timeout_s})
-
-        api: Optional[Dict[str, Any]] = None
-        load: Optional[Dict[str, Any]] = None
-        sec: Optional[Dict[str, Any]] = None
-
-        if req.mode in ("api", "api+load", "api+security", "api+load+security", "load+security", "security"):
-            api = perfeto.run_functional(all_reqs, env, timeout_s, collection_checks=collection_checks)
-        if req.mode in ("load", "api+load", "load+security", "api+load+security"):
-            load = perfeto.run_load(
-                all_reqs,
-                env,
-                timeout_s,
-                vus,
-                duration,
-                ramp_up_s=req.ramp_up_s or 0,
-                stages=req.stages,
-                think_time_ms=req.think_time_ms,
-                think_time_min_ms=req.think_time_min_ms,
-                think_time_max_ms=req.think_time_max_ms,
-                weights=req.weights,
-            )
-        if req.mode in ("security", "api+security", "load+security", "api+load+security"):
-            if api is None:
-                api = perfeto.run_functional(all_reqs, env, timeout_s, collection_checks=collection_checks)
-            sec = perfeto.security_scan_from_results(api)
-
-        # Map modes to payloads / status.
-        reports_dir = workspaces.get_reports_dir(workspace_id, email)
-        if req.mode == "api":
-            assert api is not None
-            api["scores"] = perfeto.compute_scores(api)
-            json_path, html_path = perfeto.save_run_and_report(api, "api", workspace_id, reports_dir)
-            api["report_id"] = os.path.splitext(os.path.basename(json_path))[0]
-            ui_status = "passed" if int(api.get("failed", 0)) == 0 else "failed"
-            run_id = backend_db.run_insert(workspace_id, email, "api", api.get("started_at"), api.get("finished_at"), json_path, html_path, ui_status, targets=targets, params=audit_params, source=run_source)
-            return RunResponse(ui_status=ui_status, payload=api, run_id=run_id)
-
-        if req.mode == "load":
-            assert load is not None
-            load["scores"] = perfeto.compute_scores(load)
-            json_path, html_path = perfeto.save_run_and_report(load, "load", workspace_id, reports_dir)
-            load["report_id"] = os.path.splitext(os.path.basename(json_path))[0]
-            ui_status = "passed" if int(load.get("failed", 0)) == 0 else "failed"
-            run_id = backend_db.run_insert(workspace_id, email, "load", load.get("started_at"), load.get("finished_at"), json_path, html_path, ui_status, targets=targets, params=audit_params, source=run_source)
-            return RunResponse(ui_status=ui_status, payload=load, run_id=run_id)
-
-        if req.mode == "security":
-            assert sec is not None
-            sec["scores"] = perfeto.compute_scores(sec)
-            json_path, html_path = perfeto.save_run_and_report(sec, "security", workspace_id, reports_dir)
-            sec["report_id"] = os.path.splitext(os.path.basename(json_path))[0]
-            weak = int(sec.get("weak_or_missing", 0))
-            ui_status = "passed" if weak == 0 else "warning"
-            run_id = backend_db.run_insert(workspace_id, email, "security", sec.get("started_at"), sec.get("finished_at"), json_path, html_path, ui_status, targets=targets, params=audit_params, source=run_source)
-            return RunResponse(ui_status=ui_status, payload=sec, run_id=run_id)
-
-        # Combined modes share a suite-like structure.
-        combined: Dict[str, Any] = {"type": "suite", "started_at": None, "finished_at": perfeto.now_iso()}
-        if api is not None:
-            combined["api"] = api
-            combined["started_at"] = api.get("started_at", combined["started_at"])
-        if load is not None:
-            combined["load"] = load
-            if combined.get("started_at") is None:
-                combined["started_at"] = load.get("started_at")
-        if sec is not None:
-            combined["security"] = sec
-            if combined.get("started_at") is None:
-                combined["started_at"] = sec.get("started_at")
-
-        failed_total = 0
-        if api is not None:
-            failed_total += int(api.get("failed", 0))
-        if load is not None:
-            failed_total += int(load.get("failed", 0))
-        weak_total = int(sec.get("weak_or_missing", 0)) if sec is not None else 0
-
-        ui_status: Literal["passed", "failed", "warning"]
-        if failed_total > 0:
-            ui_status = "failed"
-        elif weak_total > 0:
-            ui_status = "warning"
-        else:
-            ui_status = "passed"
-
-        combined["scores"] = perfeto.compute_scores(combined)
-        json_path, html_path = perfeto.save_run_and_report(combined, "suite", workspace_id, reports_dir)
-        combined["report_id"] = os.path.splitext(os.path.basename(json_path))[0]
-        run_id = backend_db.run_insert(workspace_id, email, "suite", combined.get("started_at"), combined.get("finished_at"), json_path, html_path, ui_status, targets=targets, params=audit_params, source=run_source)
-        return RunResponse(ui_status=ui_status, payload=combined, run_id=run_id)
+        payload, ui_status = perfeto.run_selected_tests(
+            all_reqs, env, req.mode, min(req.timeout, _cap_timeout()),
+            collection_checks=collection_checks, **_run_options(req),
+        )
+        return _save_run(req, email, run_source, payload, ui_status, (req.collection_name or "").strip())
 
     except SystemExit as e:
         # perfeto.die() raises SystemExit; surface as 400 for the UI
@@ -1320,6 +1376,23 @@ def _run_tests_impl(req: RunRequest, email: str, run_source: str) -> RunResponse
             _record_run_end(email)
         duration_s = round(time.time() - run_started_at, 2)
         logger.info("run_end user=%s workspace=%s mode=%s duration_s=%s source=%s", email, workspace_id_for_log, req.mode, duration_s, run_source)
+
+
+def _save_run(
+    req: RunRequest, email: str, run_source: str, payload: Dict[str, Any], ui_status: str, targets: str
+) -> RunResponse:
+    """Store the report and the run record (audit: who, targets, params) of run_selected_tests."""
+    workspace_id = resolve_workspace_for_user(req.workspace_id, email)
+    kind = req.mode if "+" not in req.mode else "suite"
+    reports_dir = workspaces.get_reports_dir(workspace_id, email)
+    json_path, html_path = perfeto.save_run_and_report(payload, kind, workspace_id, reports_dir)
+    payload["report_id"] = os.path.splitext(os.path.basename(json_path))[0]
+    params = {"mode": req.mode, **req.model_dump(include=_RUN_OPTION_FIELDS, exclude_defaults=True)}
+    run_id = backend_db.run_insert(
+        workspace_id, email, kind, payload.get("started_at"), payload.get("finished_at"), json_path, html_path, ui_status,
+        targets=targets, params=json.dumps(params), source=run_source,
+    )
+    return RunResponse(ui_status=ui_status, payload=payload, run_id=run_id)
 
 
 @app.get("/api/collections", response_model=List[CollectionSummary])
@@ -1343,7 +1416,9 @@ def list_collections(
         else:
             group = "Default"
         grouped.setdefault(group, []).append(
-            RequestSummary(name_path=np, method=r.get("method") or "GET", url=r.get("url") or "")
+            RequestSummary(
+                name_path=np, method=r.get("method") or "GET", url=r.get("url") or "", copied_from=r.get("copied_from"),
+            )
         )
 
     out: List[CollectionSummary] = []
@@ -1468,6 +1543,12 @@ def create_schedule(
     email: str = Depends(get_current_user),
 ) -> ScheduleCreateResponse:
     """Create a schedule. Returns schedule ID and next run time. Validates cron and rejects past next-run."""
+    return _create_schedule(req, email)
+
+
+def _create_schedule(
+    req: CreateScheduleRequest, email: str, run_options: Optional[Dict[str, Any]] = None
+) -> ScheduleCreateResponse:
     wid = resolve_workspace_for_user(req.workspace_id, email)
     cron = (req.schedule_cron or "").strip()
     at = (req.schedule_at or "").strip()
@@ -1499,6 +1580,7 @@ def create_schedule(
         "run_type": req.run_type,
         "collection_name": req.collection_name or None,
         "environment": req.environment or None,
+        "run_options": run_options,
         "schedule_cron": cron or None,
         "schedule_at": at or None,
         "timezone": req.timezone or "UTC",
@@ -1624,6 +1706,29 @@ def schedule_action(
     return schedules[idx]
 
 
+def _suite_parts(data: Dict[str, Any]) -> List[str]:
+    """The tests a combined run consists of."""
+    return [k for k in ("api", "load", "security") if data.get(k)] if data.get("type") == "suite" else []
+
+
+def _report_status(data: Dict[str, Any]) -> Optional[str]:
+    """Result of a saved run. Reports from older versions do not contain it, so it is worked out from the numbers."""
+    if data.get("ui_status"):
+        return str(data["ui_status"])
+    r_type = data.get("type")
+    if r_type == "single":
+        return "passed" if data.get("ok") else "failed"
+    if r_type not in ("functional", "load", "security", "suite"):
+        return None
+    tests = [data[k] for k in _suite_parts(data)] if r_type == "suite" else [data]
+    try:
+        if sum(int(t.get("failed") or 0) for t in tests) > 0:
+            return "failed"
+        return "warning" if sum(int(t.get("weak_or_missing") or 0) for t in tests) > 0 else "passed"
+    except Exception:
+        return None
+
+
 @app.get("/api/reports", response_model=List[ReportSummary])
 def list_reports(
     workspace_id: Optional[str] = None,
@@ -1645,71 +1750,31 @@ def list_reports(
             data = perfeto.read_json(path)
         except Exception:
             continue
+        if not isinstance(data, dict):
+            continue
 
         r_type = str(data.get("type") or "run")
-        started = data.get("started_at")
-        finished = data.get("finished_at")
+        started = str(data["started_at"]) if data.get("started_at") else None
+        finished = str(data["finished_at"]) if data.get("finished_at") else None
 
         primary_collection: Optional[str] = None
         try:
-            if r_type == "functional":
-                results = data.get("results") or []
-                if results:
-                    first = results[0]
-                    name_path = str(first.get("name_path") or "")
-                    primary_collection = name_path.split("/", 1)[0] if name_path else None
-            elif r_type == "load":
-                by_request = data.get("by_request") or {}
-                if by_request:
-                    first_key = next(iter(by_request.keys()), "")
-                    primary_collection = first_key.split("/", 1)[0] if first_key else None
-            elif r_type == "security":
-                findings = data.get("findings") or []
-                if findings:
-                    name_path = str(findings[0].get("name_path") or "")
-                    primary_collection = name_path.split("/", 1)[0] if name_path else None
-            elif r_type == "suite":
-                api = data.get("api") or {}
-                results = api.get("results") or []
-                if results:
-                    first = results[0]
-                    name_path = str(first.get("name_path") or "")
-                    primary_collection = name_path.split("/", 1)[0] if name_path else None
+            if r_type in ("functional", "load", "security", "suite"):
+                tests = [data[k] for k in _suite_parts(data)] if r_type == "suite" else [data]
+                names = [
+                    name
+                    for t in tests
+                    for name in [*(r.get("name_path") for r in (t.get("results") or t.get("findings") or [])[:1]), *list(t.get("by_request") or {})[:1]]
+                    if name
+                ]
+                primary_collection = str(names[0]).split("/", 1)[0] if names else None
             elif r_type == "single":
                 url = data.get("url") or ""
                 primary_collection = (url[:80] + "…") if len(url) > 80 else url if url else None
         except Exception:
             primary_collection = None
-
-        status_val: Optional[str] = None
-        try:
-            if r_type == "functional":
-                failed = int(data.get("failed", 0))
-                status_val = "passed" if failed == 0 else "failed"
-            elif r_type == "load":
-                failed = int(data.get("failed", 0))
-                status_val = "passed" if failed == 0 else "failed"
-            elif r_type == "security":
-                weak = int(data.get("weak_or_missing", 0))
-                status_val = "passed" if weak == 0 else "warning"
-            elif r_type == "suite":
-                failed_total = 0
-                weak_total = 0
-                for key in ("api", "load"):
-                    part = data.get(key) or {}
-                    failed_total += int(part.get("failed", 0))
-                sec = data.get("security") or {}
-                weak_total = int(sec.get("weak_or_missing", 0))
-                if failed_total > 0:
-                    status_val = "failed"
-                elif weak_total > 0:
-                    status_val = "warning"
-                else:
-                    status_val = "passed"
-            elif r_type == "single":
-                status_val = "passed" if data.get("ok") else "failed"
-        except Exception:
-            status_val = None
+        if isinstance(data.get("request"), dict):  # manual run with load or security tests
+            primary_collection = str(data["request"].get("url") or "")[:80] or None
 
         summaries.append(
             ReportSummary(
@@ -1719,7 +1784,8 @@ def list_reports(
                 started_at=started,
                 finished_at=finished,
                 primary_collection=primary_collection,
-                status=status_val,
+                status=_report_status(data),
+                parts=_suite_parts(data),
             )
         )
 
@@ -1776,6 +1842,8 @@ def _compute_dashboard_stats(reports_dir: str) -> DashboardStats:
             data = perfeto.read_json(path)
         except Exception:
             continue
+        if not isinstance(data, dict):
+            continue
         r_type = str(data.get("type") or "run")
         started = data.get("started_at")
         total_runs += 1
@@ -1799,6 +1867,7 @@ def _compute_dashboard_stats(reports_dir: str) -> DashboardStats:
                 status_val = "passed" if data.get("ok") else "failed"
         except Exception:
             status_val = None
+        status_val = data.get("ui_status") or status_val
 
         if status_val == "passed":
             passed_count += 1
@@ -1901,11 +1970,13 @@ def _build_trend_points(
             data = perfeto.read_json(path)
         except Exception:
             continue
+        if not isinstance(data, dict):
+            continue
         r_type = str(data.get("type") or "run")
         if report_type_filter and report_type_filter != "all" and r_type != report_type_filter:
             continue
-        started = data.get("started_at")
-        finished = data.get("finished_at")
+        started = str(data["started_at"]) if data.get("started_at") else None
+        finished = str(data["finished_at"]) if data.get("finished_at") else None
         primary_collection: Optional[str] = None
         try:
             if r_type == "functional":
@@ -1933,6 +2004,8 @@ def _build_trend_points(
                 primary_collection = (url[:80] + "…") if len(url) > 80 else (url if url else None)
         except Exception:
             primary_collection = None
+        if isinstance(data.get("request"), dict):  # manual run with load or security tests
+            primary_collection = str(data["request"].get("url") or "")[:80] or None
         if collection_filter and collection_filter != "all" and (primary_collection or "") != collection_filter:
             continue
         status_val: Optional[str] = None
@@ -1969,6 +2042,7 @@ def _build_trend_points(
                 status_val = "passed" if data.get("ok") else "failed"
         except Exception:
             pass
+        status_val = data.get("ui_status") or status_val
         points.append({
             "id": fname.rsplit(".", 1)[0],
             "filename": fname,
@@ -1980,7 +2054,7 @@ def _build_trend_points(
             "metrics": metrics,
             "quality_gate": None,
         })
-    points.sort(key=lambda p: (p.get("started_at") or ""), reverse=False)
+    points.sort(key=lambda p: str(p.get("started_at") or ""))
     return points
 
 
@@ -2076,6 +2150,23 @@ def _get_report_data(report_id: str, workspace_id: Optional[str], email: str) ->
     return data, reports_dir_abs
 
 
+def _report_gate(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Outcome of the quality gate of a saved run."""
+    gate = data.get("quality_gate")
+    if isinstance(gate, dict):
+        return {"passed": bool(gate.get("passed", True)), "reasons": gate.get("reasons") or []}
+    scores = data.get("scores") or {}
+    return {"passed": scores.get("quality_gate") != "FAILED", "reasons": scores.get("failure_reasons") or []}
+
+
+def _failed_results(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Requests that failed, in any test of a saved run."""
+    if data.get("type") == "single":
+        return [] if data.get("ok") else [data]
+    tests = [data[k] for k in _suite_parts(data)] if data.get("type") == "suite" else [data]
+    return [r for t in tests for r in (t.get("results") or []) if not r.get("ok")]
+
+
 @app.get("/api/reports/{report_id}/summary")
 def get_report_summary(
     report_id: str,
@@ -2086,25 +2177,28 @@ def get_report_summary(
     """Machine-readable CI summary: totals, checks, thresholds, top regressions, report_url."""
     data, _ = _get_report_data(report_id, workspace_id, email)
     rtype = data.get("type") or "run"
-    totals = {"count": data.get("count") or 0, "passed": data.get("passed") or 0, "failed": data.get("failed") or 0}
-    if rtype == "load":
-        totals["samples"] = data.get("samples") or 0
-        totals["error_rate_pct"] = data.get("error_rate_pct")
-        totals["rps"] = data.get("rps")
-        totals["p95_ms"] = data.get("p95_ms")
-        totals["p99_ms"] = data.get("p99_ms")
-    checks = data.get("checks_summary") or {}
-    scores = data.get("scores") or {}
-    quality_gate = data.get("quality_gate") or scores
-    thresholds = {
-        "passed": quality_gate.get("passed", True),
-        "reasons": quality_gate.get("reasons") or quality_gate.get("failure_reasons") or [],
-    }
+    is_suite = rtype == "suite"
+    load = (data.get("load") if is_suite else data if rtype == "load" else None) or {}
+    main = (data.get("api") or ({} if load else data.get("security")) or {}) if is_suite else data
+    if rtype == "single":
+        totals = {"count": 1, "passed": int(bool(data.get("ok"))), "failed": int(not data.get("ok"))}
+    else:
+        counted = {} if main is load else main
+        totals = {k: counted.get(k) or 0 for k in ("count", "passed", "failed")}
+    if load:  # requests of the API test and the load test together
+        totals["count"] += load.get("samples") or 0
+        totals["passed"] += load.get("ok") or 0
+        totals["failed"] += load.get("failed") or 0
+        totals["samples"] = load.get("samples") or 0
+        totals["error_rate_pct"] = load.get("error_rate_pct")
+        totals["rps"] = load.get("rps")
+        totals["p95_ms"] = load.get("p95_ms")
+        totals["p99_ms"] = load.get("p99_ms")
+    checks = main.get("checks_summary") or {}
+    thresholds = _report_gate(data)
     top_regressions: List[Dict[str, Any]] = []
-    if data.get("failed", 0) > 0 and isinstance(data.get("results"), list):
-        for r in data.get("results", [])[:20]:
-            if not r.get("ok"):
-                top_regressions.append({"name_path": r.get("name_path"), "status": r.get("status"), "error": r.get("error")})
+    for r in _failed_results(data)[:20]:
+        top_regressions.append({"name_path": r.get("name_path") or r.get("url"), "status": r.get("status"), "error": r.get("error")})
     report_url = None
     if base_url:
         report_url = f"{base_url.rstrip('/')}/reports?selected={report_id}"
@@ -2142,7 +2236,7 @@ def get_report_summary(
         "thresholds": thresholds,
         "top_regressions": top_regressions[:10],
         "report_url": report_url,
-        "passed": thresholds["passed"] and (totals.get("failed") or 0) == 0,
+        "passed": thresholds["passed"] and _report_status(data) != "failed" and (totals.get("failed") or 0) == 0,
     }
 
 
@@ -2155,19 +2249,30 @@ def get_report_junit(
     """JUnit XML for CI test reporting (e.g. Jenkins, GitLab)."""
     data, _ = _get_report_data(report_id, workspace_id, email)
     rtype = data.get("type") or "run"
-    results = data.get("results") or []
-    if not results and rtype == "suite":
-        api = data.get("api") or {}
-        results = api.get("results") or []
-        rtype = "api"
-    if not results and (data.get("by_request") or data.get("type") == "load"):
-        by_request = data.get("by_request") or {}
-        for name_path, metrics in by_request.items():
-            results.append({
-                "name_path": name_path,
-                "ok": (metrics.get("failed") or 0) == 0,
-                "error": f"failed={metrics.get('failed')} samples={metrics.get('samples')}" if (metrics.get("failed") or 0) > 0 else None,
-            })
+    tests = [(k, data[k]) for k in _suite_parts(data)] if rtype == "suite" else [(rtype, data)]
+    results: List[Dict[str, Any]] = []
+    for kind, t in tests:
+        if kind == "load":
+            for name_path, m in (t.get("by_request") or {}).items():
+                failed_count = m.get("failed") or 0
+                results.append({
+                    "kind": kind, "name_path": name_path, "ok": failed_count == 0,
+                    "error": f"failed={failed_count} samples={m.get('samples')}" if failed_count else None,
+                })
+        elif kind == "security":
+            issues = [f for c in (t.get("advanced") or {}).values() for f in (c.get("findings") or [])]
+            for f in t.get("findings") or []:
+                errors = [f"{i.get('title')}: {i.get('detail')}" for i in issues if i.get("name_path") == f.get("name_path")]
+                if f.get("error"):
+                    errors.insert(0, str(f["error"]))
+                results.append({"kind": kind, "name_path": f.get("name_path"), "ok": not errors, "error": "; ".join(errors)})
+        elif kind == "single":
+            results.append({"kind": kind, "url": t.get("url"), "ok": bool(t.get("ok")), "error": t.get("error")})
+        else:
+            results.extend({**r, "kind": kind} for r in t.get("results") or [])
+    if data.get("quality_gate") or data.get("scores"):
+        gate = _report_gate(data)
+        results.append({"kind": "quality_gate", "name_path": "Quality gate", "ok": gate["passed"], "error": "; ".join(gate["reasons"])})
     total = len(results)
     failed = sum(1 for r in results if not r.get("ok"))
     import xml.etree.ElementTree as ET
@@ -2175,7 +2280,7 @@ def get_report_junit(
     suite = ET.SubElement(root, "testsuite", name=rtype or "run", tests=str(total), failures=str(failed), errors="0")
     for r in results:
         name = (r.get("name_path") or r.get("url") or "request").replace(" ", "_")[:200]
-        tc = ET.SubElement(suite, "testcase", name=name, classname=rtype)
+        tc = ET.SubElement(suite, "testcase", name=name, classname=r["kind"])
         if not r.get("ok"):
             err = ET.SubElement(tc, "failure", message=r.get("error") or "Failed")
             err.text = r.get("error") or str(r.get("assertions") or [])
@@ -2221,9 +2326,21 @@ async def import_postman(
 
     try:
         reqs = perfeto.parse_postman_collection(data)
+        # An import replaces the imported collections, but not the ones built from them (smoke, regression, ...).
+        old = _load_collection_json_optional(wid, email) or {}
+        built = [str(n) for n in old.get("built_collections") or []]
+        imported = {r.name_path for r in reqs}
+        kept = [
+            r for r in old.get("requests") or []
+            if _collection_of(r) in built and r.get("name_path") not in imported
+        ]
         perfeto.write_json(
             coll_file,
-            {"imported_at": perfeto.now_iso(), "requests": [dataclasses.asdict(r) for r in reqs]},
+            {
+                "imported_at": perfeto.now_iso(),
+                "requests": [dataclasses.asdict(r) for r in reqs] + kept,
+                "built_collections": built,
+            },
         )
     except SystemExit as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -2248,6 +2365,12 @@ def _load_collection_json(workspace_id: str, email: str) -> Dict[str, Any]:
         return perfeto.read_json(coll_file)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to read collection: {e}") from e
+
+
+def _collection_of(request: Dict[str, Any]) -> str:
+    """Collection (first part of name_path) a stored request belongs to."""
+    path = str(request.get("name_path") or "")
+    return path.split("/", 1)[0].strip() if "/" in path else "Default"
 
 
 def _load_collection_json_optional(workspace_id: str, email: str) -> Optional[Dict[str, Any]]:
@@ -2287,6 +2410,8 @@ def rename_collection_group(
 
     if updated == 0:
         raise HTTPException(status_code=404, detail=f"Group not found: {group_name}")
+    if group_name in (data.get("built_collections") or []):
+        data["built_collections"] = [new_name if n == group_name else n for n in data["built_collections"]]
 
     try:
         perfeto.write_json(workspaces.get_collection_file(wid, email), data)
@@ -2313,11 +2438,63 @@ def delete_collection_group(
         raise HTTPException(status_code=404, detail=f"Group not found: {group_name}")
 
     data["requests"] = kept
+    if data.get("built_collections"):
+        data["built_collections"] = [n for n in data["built_collections"] if n != group_name]
     try:
         perfeto.write_json(workspaces.get_collection_file(wid, email), data)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save collection: {e}") from e
     return {"deleted": group_name, "removed_requests": removed}
+
+
+@app.post("/api/collections/groups")
+def build_collection(
+    body: BuildCollectionRequest,
+    workspace_id: Optional[str] = None,
+    email: str = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Copy requests of existing collections into a collection such as "Smoke". The originals stay as they are."""
+    name = body.name.strip()
+    if not name or "/" in name:
+        raise HTTPException(status_code=400, detail="Enter a collection name without a slash (/).")
+    validate_safe_name(name, "name")
+    wid = resolve_workspace_for_user(workspace_id, email)
+    data = _load_collection_json(wid, email)
+    requests = data.get("requests") or []
+
+    groups = {_collection_of(r) for r in requests}
+    if body.add_to_existing:
+        if name not in groups:
+            raise HTTPException(status_code=404, detail=f"Collection not found: {name}")
+    elif name.lower() in {g.lower() for g in groups}:
+        raise HTTPException(status_code=409, detail=f"A collection named {name} already exists.")
+
+    by_path = {str(r.get("name_path") or "").strip(): r for r in requests}
+    wanted = list(dict.fromkeys(p.strip() for p in body.name_paths))
+    if any(p not in by_path for p in wanted):
+        raise HTTPException(status_code=400, detail="Some of the selected requests no longer exist. Refresh the page and select them again.")
+
+    added = 0
+    for path in wanted:
+        # The original path is kept, so requests of different collections cannot clash and their origin stays visible.
+        origin = by_path[path].get("copied_from") or path
+        target = f"{name}/{origin}"
+        if target in by_path or _collection_of(by_path[path]) == name:
+            continue
+        new_request = {**copy.deepcopy(by_path[path]), "name_path": target, "copied_from": origin}
+        requests.append(new_request)
+        by_path[target] = new_request
+        added += 1
+
+    data["requests"] = requests
+    if not body.add_to_existing:
+        data["built_collections"] = [*(data.get("built_collections") or []), name]
+    if added:
+        try:
+            perfeto.write_json(workspaces.get_collection_file(wid, email), data)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to save collection: {e}") from e
+    return {"name": name, "added": added, "skipped": len(wanted) - added}
 
 
 # --------------- Request CRUD (single API in collection) ---------------

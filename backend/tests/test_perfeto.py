@@ -234,3 +234,48 @@ def test_generate_report_suite_has_no_nested_chart_boxes():
     }
     html = generate_report(data)
     assert '<div class="chart-box"><div class="chart-box">' not in html
+
+
+# ---------- postman import ----------
+def test_postman_import_inherits_auth():
+    def req(name, **extra):
+        return {"name": name, "request": {"method": "GET", "url": "https://a.test", **extra}}
+
+    coll = {
+        "auth": {"type": "bearer", "bearer": [{"key": "token", "value": "{{token}}"}]},
+        "item": [
+            req("inherits"),
+            req("none", auth={"type": "noauth"}),
+            req("explicit", header=[{"key": "authorization", "value": "Custom x"}]),
+            req("v20", auth={"type": "basic", "basic": {"username": "u", "password": "p"}}),
+            {
+                "name": "folder",
+                "auth": {"type": "apikey", "apikey": [{"key": "key", "value": "X-Api-Key"}, {"key": "value", "value": "k"}]},
+                "item": [req("child")],
+            },
+        ],
+    }
+    headers = {r.name_path: r.headers for r in perfeto.parse_postman_collection(coll)}
+    assert headers == {
+        "inherits": {"Authorization": "Bearer {{token}}"},
+        "none": {},
+        "explicit": {"authorization": "Custom x"},
+        "v20": {"Authorization": "Basic dTpw"},
+        "folder/child": {"X-Api-Key": "k"},
+    }
+
+
+def test_postman_import_without_auth_adds_no_headers():
+    coll = {"item": [{"name": "r", "request": {"method": "GET", "url": "https://a.test"}}]}
+    assert perfeto.parse_postman_collection(coll)[0].headers == {}
+
+
+def test_security_scan_still_checks_long_saved_bodies():
+    def scan(body):
+        run = {"results": [{"name_path": "A", "url": "https://a.test", "status": 500, "response_headers": {}, "body_preview": body}]}
+        return security_scan_from_results(run)["findings"][0]
+
+    short = "Traceback (most recent call last): boom"
+    assert scan(short)["leak_scan"]
+    assert scan(short + "x" * 50_000)["leak_scan"] == scan(short)["leak_scan"]
+    assert scan(None)["verbose_error"] is False

@@ -1,28 +1,24 @@
 import React, { useState, useMemo } from 'react';
 import type { ResponseView } from '../../types/api';
+import { ResponseDataTable } from './ResponseDataTable';
+import { parseBody, toTable, type ParsedBody } from './responseData';
 
 export interface ResponseTabsProps {
   view: ResponseView;
+  /** Open on the table when the response can be shown as one. */
+  preferTable?: boolean;
 }
 
-type TabId = 'pretty' | 'raw' | 'headers' | 'cookies' | 'timeline';
+type TabId = 'table' | 'pretty' | 'raw' | 'headers' | 'cookies' | 'timeline';
 
-function parseJsonSafe(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-}
-
-/* Explicit hex colors so JSON is always syntax-highlighted (no dependency on CSS variables) */
+/* Theme-aware colors (theme.css) */
 const jsonColors = {
-  key: '#7ee787',   /* green – property names */
-  str: '#2563eb',   /* primary blue – strings (matches button blue) */
-  num: '#ffb86c',  /* orange – numbers */
-  bool: '#ff79c6', /* pink – true/false */
-  null: '#8b949e', /* gray – null */
-  bracket: '#8b949e', /* gray – { } [ ] */
+  key: 'var(--json-key)',
+  str: 'var(--json-str)',
+  num: 'var(--json-num)',
+  bool: 'var(--json-bool)',
+  null: 'var(--json-null)',
+  bracket: 'var(--json-null)',
 };
 const jsonStyles = {
   key: { color: jsonColors.key },
@@ -55,7 +51,8 @@ function JsonNode({ data, depth = 0 }: { data: unknown; depth?: number }) {
             ))}
           </div>
         )}
-        {open && <span className="json-bracket" style={jsonStyles.bracket}>]</span>}
+        {!open && <span className="text-muted" style={{ fontSize: 'inherit' }}> {data.length} item{data.length === 1 ? '' : 's'} </span>}
+        <span className="json-bracket" style={jsonStyles.bracket}>]</span>
       </span>
     );
   }
@@ -76,16 +73,21 @@ function JsonNode({ data, depth = 0 }: { data: unknown; depth?: number }) {
             ))}
           </div>
         )}
-        {open && <span className="json-bracket" style={jsonStyles.bracket}>{'}'}</span>}
+        {!open && <span className="text-muted" style={{ fontSize: 'inherit' }}> {entries.length} field{entries.length === 1 ? '' : 's'} </span>}
+        <span className="json-bracket" style={jsonStyles.bracket}>{'}'}</span>
       </span>
     );
   }
   return null;
 }
 
+/** Every token becomes an element, so coloring a long text would freeze the page. */
+const MAX_HIGHLIGHT_CHARS = 50_000;
+
 /** Highlights raw JSON string with colored spans (for fallback and Raw tab) */
 function highlightRawJson(text: string): React.ReactNode {
   if (!text) return '(empty)';
+  if (text.length > MAX_HIGHLIGHT_CHARS) return text;
   const parts: React.ReactNode[] = [];
   let pos = 0;
   while (pos < text.length) {
@@ -120,12 +122,11 @@ function highlightRawJson(text: string): React.ReactNode {
   return parts;
 }
 
-function PrettyContent({ body }: { body: string }) {
-  const parsed = useMemo(() => parseJsonSafe(body), [body]);
+function PrettyContent({ body, parsed }: { body: string; parsed: ParsedBody | null }) {
   if (parsed !== null) {
     return (
       <pre className="json-pretty" style={{ margin: 0, fontFamily: 'ui-monospace, monospace', fontSize: 12 }}>
-        <JsonNode data={parsed} />
+        <JsonNode data={parsed.data} />
       </pre>
     );
   }
@@ -144,8 +145,11 @@ function parseSetCookie(headers: Record<string, string>): Array<{ name: string; 
   return [{ name: 'Set-Cookie', value: setCookie, attrs: undefined }];
 }
 
-export const ResponseTabs: React.FC<ResponseTabsProps> = ({ view }) => {
-  const [activeTab, setActiveTab] = useState<TabId>('pretty');
+export const ResponseTabs: React.FC<ResponseTabsProps> = ({ view, preferTable = false }) => {
+  const parsed = useMemo(() => parseBody(view.body || ''), [view.body]);
+  const table = useMemo(() => (parsed ? toTable(parsed.data) : null), [parsed]);
+  const [chosenTab, setActiveTab] = useState<TabId>(preferTable ? 'table' : 'pretty');
+  const activeTab = chosenTab === 'table' && !table ? 'pretty' : chosenTab;
   const [headerSearch, setHeaderSearch] = useState('');
   const headersArr = useMemo(() => Object.entries(view.headers), [view.headers]);
   const filteredHeaders = useMemo(
@@ -155,6 +159,7 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({ view }) => {
   const cookies = useMemo(() => parseSetCookie(view.headers), [view.headers]);
 
   const tabs: { id: TabId; label: string }[] = [
+    ...(table ? [{ id: 'table' as const, label: 'Table' }] : []),
     { id: 'pretty', label: 'Pretty' },
     { id: 'raw', label: 'Raw' },
     { id: 'headers', label: 'Headers' },
@@ -192,9 +197,15 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({ view }) => {
         ))}
       </div>
       <div role="tabpanel" style={{ minHeight: 120 }}>
+        {parsed?.truncated && (activeTab === 'table' || activeTab === 'pretty') && (
+          <p className="response-note">
+            Perfeto saves only the start of long responses, so this data is not complete and the last record may be missing fields.
+          </p>
+        )}
+        {activeTab === 'table' && table && <ResponseDataTable key={view.body.length} table={table} />}
         {activeTab === 'pretty' && (
           <div className="response-json-view" style={{ maxHeight: 360, overflow: 'auto' }}>
-            <PrettyContent body={view.body} />
+            <PrettyContent body={view.body} parsed={parsed} />
           </div>
         )}
         {activeTab === 'raw' && (
@@ -218,7 +229,7 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({ view }) => {
                 Copy all
               </button>
             </div>
-            <div style={{ overflow: 'auto', maxHeight: 320, borderRadius: 10, border: '1px solid var(--response-border)', overflow: 'hidden' }}>
+            <div style={{ overflow: 'auto', maxHeight: 320, borderRadius: 10, border: '1px solid var(--response-border)' }}>
               <table className="response-headers-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
                 <thead>
                   <tr style={{ borderBottom: '1px solid var(--response-border)' }}>

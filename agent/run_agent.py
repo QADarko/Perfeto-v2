@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
@@ -95,10 +96,48 @@ def run_job_locally(
     think_time_max_ms = payload.get("think_time_max_ms")
     weights = payload.get("weights")
 
+    options: Dict[str, Any] = {
+        "vus": vus,
+        "duration_s": duration,
+        "load_options": {
+            "ramp_up_s": ramp_up_s,
+            "stages": stages,
+            "think_time_ms": think_time_ms,
+            "think_time_min_ms": think_time_min_ms,
+            "think_time_max_ms": think_time_max_ms,
+            "weights": weights,
+        },
+        "fail_on_sla_breach": bool(payload.get("auto_fail_on_threshold")),
+        "advanced_security": {
+            name: bool(payload.get(f"security_{name}"))
+            for name in ("active_scan", "injection_detection", "parameter_fuzzing", "dependency_cve_scan", "tls_validation")
+        },
+        "probe_writes": bool(payload.get("security_include_writes")),
+    }
+    if payload.get("stress_mode"):
+        options["load_options"]["stress"] = {
+            "enabled": True,
+            "error_rate_pct": payload.get("stress_error_rate_pct"),
+            "step_vus": payload.get("stress_step_vus"),
+            "step_duration_s": payload.get("stress_step_duration_s"),
+            "max_duration_s": payload.get("stress_max_duration_s"),
+        }
+    if payload.get("sla_p95_ms_max") is not None or payload.get("sla_error_pct_max") is not None:
+        options["sla"] = {"p95_ms_max": payload.get("sla_p95_ms_max"), "error_pct_max": payload.get("sla_error_pct_max")}
+
     if scope == "single":
         method = (payload.get("method") or "GET").upper()
         url = str(payload.get("url") or "")
-        res = perfeto.http_request(method, url, {}, None, timeout_s)
+        headers = dict(payload.get("headers") or {})
+        if mode != "api":
+            name = f"{method} {urllib.parse.urlsplit(url).path or '/'}"
+            target = RequestDef(name_path=name, method=method, url=url, headers=headers, body=payload.get("body"))
+            out, status = perfeto.run_selected_tests(
+                [target], {}, mode, timeout_s, body_chars=perfeto.http.SAVED_BODY_CHARS_SINGLE, **options
+            )
+            out["request"] = {"method": method, "url": url}
+            return out, status
+        res = perfeto.http_request(method, url, headers, payload.get("body"), timeout_s)
         status = "passed" if res.ok else "failed"
         out = {
             "type": "single",
@@ -111,7 +150,7 @@ def run_job_locally(
             "elapsed_ms": res.elapsed_ms,
             "error": res.error,
             "headers": res.headers,
-            "body_preview": (res.body_text or "")[:4000],
+            "body_preview": (res.body_text or "")[:perfeto.http.SAVED_BODY_CHARS_SINGLE],
         }
         return out, status
 
@@ -123,61 +162,7 @@ def run_job_locally(
     if not all_reqs:
         return {"type": "functional", "error": "No requests in collection", "count": 0, "passed": 0, "failed": 0}, "failed"
 
-    api: Optional[Dict[str, Any]] = None
-    load: Optional[Dict[str, Any]] = None
-    sec: Optional[Dict[str, Any]] = None
-
-    if mode in ("api", "api+load", "api+security", "api+load+security", "load+security", "security"):
-        api = perfeto.run_functional(all_reqs, env, timeout_s, collection_checks=collection_checks)
-    if mode in ("load", "api+load", "load+security", "api+load+security"):
-        load = perfeto.run_load(
-            all_reqs,
-            env,
-            timeout_s,
-            vus,
-            duration,
-            ramp_up_s=ramp_up_s,
-            stages=stages,
-            think_time_ms=think_time_ms,
-            think_time_min_ms=think_time_min_ms,
-            think_time_max_ms=think_time_max_ms,
-            weights=weights,
-        )
-    if mode in ("security", "api+security", "load+security", "api+load+security"):
-        if api is None:
-            api = perfeto.run_functional(all_reqs, env, timeout_s, collection_checks=collection_checks)
-        sec = perfeto.security_scan_from_results(api)
-
-    if mode == "api":
-        api["scores"] = perfeto.compute_scores(api)
-        status = "passed" if int(api.get("failed", 0)) == 0 else "failed"
-        return api, status
-    if mode == "load":
-        load["scores"] = perfeto.compute_scores(load)
-        status = "passed" if int(load.get("failed", 0)) == 0 else "failed"
-        return load, status
-    if mode == "security":
-        sec["scores"] = perfeto.compute_scores(sec)
-        status = "warning" if int(sec.get("weak_or_missing", 0)) > 0 else "passed"
-        return sec, status
-
-    # Suite
-    combined: Dict[str, Any] = {"type": "suite", "started_at": None, "finished_at": perfeto.now_iso()}
-    if api:
-        combined["api"] = api
-        combined["started_at"] = api.get("started_at")
-    if load:
-        combined["load"] = load
-        if not combined.get("started_at"):
-            combined["started_at"] = load.get("started_at")
-    if sec:
-        combined["security"] = sec
-        if not combined.get("started_at"):
-            combined["started_at"] = sec.get("started_at")
-    failed = int(api.get("failed", 0) if api else 0) + int(load.get("failed", 0) if load else 0)
-    status = "passed" if failed == 0 else "failed"
-    combined["scores"] = perfeto.compute_scores(combined)
-    return combined, status
+    return perfeto.run_selected_tests(all_reqs, env, mode, timeout_s, collection_checks=collection_checks, **options)
 
 
 def main() -> None:

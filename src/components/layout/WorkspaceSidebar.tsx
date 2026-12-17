@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useRef, useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { API_BASE_URL, useAuthenticatedFetch } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
@@ -8,6 +8,8 @@ export type RequestSummary = {
   name_path: string;
   method: string;
   url: string;
+  /** Path of the original, for a request in a collection built from others. */
+  copied_from?: string | null;
 };
 
 export type CollectionSummary = {
@@ -60,6 +62,23 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   error,
 }) => {
   const [search, setSearch] = useState('');
+  const asideRef = useRef<HTMLElement>(null);
+
+  // End the sidebar at the bottom of the window, also while the page header is still in view above it.
+  useEffect(() => {
+    const fit = () => {
+      const body = asideRef.current?.parentElement;
+      if (body) asideRef.current?.style.setProperty('--sidebar-top', `${Math.max(0, body.getBoundingClientRect().top)}px`);
+    };
+    fit();
+    window.addEventListener('scroll', fit, { passive: true });
+    window.addEventListener('resize', fit);
+    return () => {
+      window.removeEventListener('scroll', fit);
+      window.removeEventListener('resize', fit);
+    };
+  }, []);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
   const { addToast } = useToast();
@@ -94,12 +113,12 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
 
   const handleRequestClick = (req: RequestSummary) => {
     navigate('/run', {
-      state: { initialScope: 'single', initialUrl: req.url, initialMethod: req.method },
+      state: { initialScope: 'single', initialUrl: req.url, initialMethod: req.method, initialNamePath: req.name_path, initialWorkspaceId: workspaceId },
     });
   };
 
   return (
-    <aside className="workspace-sidebar">
+    <aside ref={asideRef} className="workspace-sidebar">
       <div className="workspace-sidebar__header">
         <div className="workspace-sidebar__title">{workspaceName}</div>
         <div className="workspace-sidebar__actions">

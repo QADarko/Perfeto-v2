@@ -32,7 +32,7 @@ Use for merge/release gates and dashboards.
 **GET /api/reports/{report_id}/junit.xml**
 
 - Query: **workspace_id**.
-- Response: JUnit XML (testsuites > testsuite > testcase). One testcase per request (API) or per endpoint (load). Failures reflect failed requests or threshold breaches.
+- Response: JUnit XML (testsuites > testsuite > testcase). One testcase per request (API, security) or per endpoint (load), for every test in a combined run, plus one named "Quality gate". Failures reflect failed requests, issues found by the advanced security checks, or threshold breaches.
 
 Use with Jenkins, GitLab JUnit reporter, or any CI that ingests JUnit XML.
 

@@ -62,6 +62,8 @@ function diff(left: unknown, right: unknown): DiffEntry[] {
   return entries.sort((a, b) => a.path.localeCompare(b.path));
 }
 
+const MAX_ROWS = 500;
+
 export const ResponseDiffView: React.FC<ResponseDiffViewProps> = ({
   left,
   right,
@@ -84,13 +86,16 @@ export const ResponseDiffView: React.FC<ResponseDiffViewProps> = ({
   }, [right.body]);
 
   const diffs = useMemo(() => diff(leftParsed, rightParsed), [leftParsed, rightParsed]);
-  const changedCount = diffs.filter(d => d.kind !== 'unchanged').length;
+  const changed = diffs.filter(d => d.kind !== 'unchanged');
+  const changedCount = changed.length;
+  const shown = diffs.length > MAX_ROWS ? changed.slice(0, MAX_ROWS) : diffs;
 
   return (
     <div className="response-diff-view" style={{ marginTop: 16 }}>
       <h4 style={{ margin: '0 0 8px', fontSize: 'var(--font-size-body)' }}>Compare responses</h4>
       <p style={{ color: 'var(--color-text-muted)', fontSize: 'var(--font-size-small)', margin: '0 0 12px' }}>
         {leftLabel} vs {rightLabel} · {changedCount} difference(s)
+        {shown.length < diffs.length && ` · showing ${shown.length === changedCount ? 'only the differences' : `the first ${MAX_ROWS}`}`}
       </p>
       <div style={{ overflow: 'auto', maxHeight: 340, border: '1px solid var(--color-border-card)', borderRadius: 10 }}>
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
@@ -102,7 +107,7 @@ export const ResponseDiffView: React.FC<ResponseDiffViewProps> = ({
             </tr>
           </thead>
           <tbody>
-            {diffs.map((d, i) => (
+            {shown.map((d, i) => (
               <tr
                 key={i}
                 style={{

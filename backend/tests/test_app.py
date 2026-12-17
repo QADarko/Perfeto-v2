@@ -17,6 +17,8 @@ def use_temp_db(monkeypatch):
         db_path = os.path.join(d, "perfeto.db")
         import backend.db as db_module
         monkeypatch.setattr(db_module, "_db_path", lambda: db_path)
+        import backend.auth as auth_module
+        monkeypatch.setattr(auth_module, "_rate", {})  # login rate limit is shared across tests
         yield
 
 
@@ -165,3 +167,55 @@ def test_domain_allowlist_allows_listed_host(client, auth_headers, monkeypatch):
         headers=auth_headers,
     )
     assert r.status_code == 200
+
+
+def test_domain_allowlist_unset_allows_all_on_repeat_calls(monkeypatch):
+    monkeypatch.delenv("PERFETO_ALLOWED_LOAD_DOMAINS", raising=False)
+    import backend.app as app_module
+    monkeypatch.setattr(app_module, "_ALLOWED_LOAD_DOMAINS", None)
+    for _ in range(2):
+        app_module._validate_load_domains(["https://any.example.org/x"])
+
+
+def test_single_run_forwards_headers_and_body(client, auth_headers, monkeypatch):
+    """POST /api/run with scope=single sends the given body and headers to the target."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    monkeypatch.delenv("PERFETO_ALLOWED_LOAD_DOMAINS", raising=False)
+    import backend.app as app_module
+    monkeypatch.setattr(app_module, "_ALLOWED_LOAD_DOMAINS", None)
+    received = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received["content_type"] = self.headers.get("Content-Type")
+            received["body"] = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8")
+            self.send_response(201)
+            self.end_headers()
+            self.wfile.write(b"x" * 50_000)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        r = client.post(
+            "/api/run",
+            json={
+                "scope": "single",
+                "url": f"http://127.0.0.1:{server.server_port}/items",
+                "method": "POST",
+                "headers": {"Content-Type": "application/json"},
+                "body": '{"name": "Žan"}',
+            },
+            headers=auth_headers,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert r.status_code == 200
+    assert r.json()["payload"]["status"] == 201
+    assert len(r.json()["payload"]["body_preview"]) == 50_000
+    assert received == {"content_type": "application/json", "body": '{"name": "Žan"}'}

@@ -127,7 +127,17 @@ def render_security_findings_table(sec: Dict[str, Any]) -> str:
         f"<tr><td>{html_escape(f.get('name_path',''))}</td><td>{'Yes' if f.get('https') else 'No'}</td><td>{html_escape(', '.join(f.get('missing_headers') or []))}</td></tr>"
         for f in findings
     )
-    return f"<table><tr><th>Request</th><th>HTTPS</th><th>Missing Security Headers</th></tr>{rows}</table>"
+    table = f"<table><tr><th>Request</th><th>HTTPS</th><th>Missing Security Headers</th></tr>{rows}</table>"
+    if not sec.get("advanced"):
+        return table
+    issues = "".join(
+        f"<tr><td>{html_escape(str(f.get('title')))}</td><td>{html_escape(str(f.get('name_path')))}</td><td>{html_escape(str(f.get('detail')))}</td></tr>"
+        for check in sec["advanced"].values()
+        for f in check.get("findings") or []
+    )
+    if not issues:
+        return table + "<h3>Advanced checks</h3><p>No issues found.</p>"
+    return table + f"<h3>Advanced checks</h3><table><tr><th>Issue</th><th>Where</th><th>Details</th></tr>{issues}</table>"
 
 
 def render_single_headers_table(headers: Dict[str, Any]) -> str:
@@ -155,8 +165,15 @@ def save_run_and_report(
     for ch in invalid:
         safe = safe.replace(ch, "_")
     safe = re.sub(r"[\x00-\x1f]", "_", safe).rstrip(" .")
-    base = f"{safe}_{stamp}"
-    json_path = os.path.join(reports_dir, base + ".json")
+    number = 1
+    while True:
+        base = f"{safe}_{stamp}" + (f"-{number}" if number > 1 else "")
+        json_path = os.path.join(reports_dir, base + ".json")
+        try:
+            open(json_path, "x").close()  # claims the name: another run may have finished in the same second
+            break
+        except FileExistsError:
+            number += 1
     html_path = os.path.join(reports_dir, base + ".html")
     write_json(json_path, run_data)
     html = generate_report(run_data)

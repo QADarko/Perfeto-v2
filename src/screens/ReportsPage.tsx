@@ -1,127 +1,132 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams, useLocation } from 'react-router-dom';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { API_BASE_URL, useAuthenticatedFetch, useAuth } from '../context/AuthContext';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { useToast } from '../context/ToastContext';
-import { ReportListSection, type ReportSummary } from '../components/reports/ReportListSection';
+import { REPORT_TYPES, ReportListSection, type ReportSummary } from '../components/reports/ReportListSection';
 import { ReportSelectedSection } from '../components/reports/ReportSelectedSection';
-import type { FunctionalRunPayload, LoadRunPayload, SecurityRunPayload, SuiteRunPayload, SingleRunPayload } from '../types/api';
+import { ALL_TYPES, filterReports, findPreviousReport, pickReport } from '../utils/reportSelection';
+import type { RunPayload } from '../types/api';
 
-type ReportDetails = FunctionalRunPayload | LoadRunPayload | SecurityRunPayload | SuiteRunPayload | SingleRunPayload;
+type ReportList = { workspaceId: string; reports: ReportSummary[]; error: string | null };
+type ReportDetails = { key: string; payload: RunPayload | null; error: string | null };
 
 export const ReportsPage: React.FC = () => {
   const { currentWorkspace } = useWorkspace();
-  const [searchParams] = useSearchParams();
-  const location = useLocation();
   const { isAuthenticated } = useAuth();
-  const [reports, setReports] = useState<ReportSummary[]>([]);
-  const [selected, setSelected] = useState<ReportSummary | null>(null);
-  const [details, setDetails] = useState<ReportDetails | null>(null);
-  const [summaryMeta, setSummaryMeta] = useState<{ correlation_dashboard_url?: string | null; time_window_ts?: { from_ts: number; to_ts: number } | null } | null>(null);
-  const [filterType, setFilterType] = useState<string>('all');
-  const [error, setError] = useState<string | null>(null);
-  const [loadingList, setLoadingList] = useState(true);
-  const [loadingDetails, setLoadingDetails] = useState(false);
   const authFetch = useAuthenticatedFetch();
   const { addToast } = useToast();
-  const selectedIdRef = useRef<string | null>(null);
   const workspaceId = currentWorkspace?.id ?? 'default';
 
+  // The type and the selected report are kept in the address, so refreshing or sharing the page shows the same report.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const typeParam = searchParams.get('type') ?? ALL_TYPES;
+  const filterType = REPORT_TYPES.includes(typeParam) ? typeParam : ALL_TYPES;
+  const wantedId = searchParams.get('selected');
+
+  const [list, setList] = useState<ReportList | null>(null);
+  const [refreshCount, setRefreshCount] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [details, setDetails] = useState<ReportDetails | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
+  const [correlationUrl, setCorrelationUrl] = useState<string | null>(null);
+
+  // Data of another workspace or report is never shown, not even for a moment.
+  const currentList = list?.workspaceId === workspaceId ? list : null;
+  const reports = useMemo(() => currentList?.reports ?? [], [currentList]);
+  const visibleReports = useMemo(() => filterReports(reports, filterType), [reports, filterType]);
+  const selected = useMemo(() => pickReport(reports, filterType, wantedId), [reports, filterType, wantedId]);
+  const previousReport = useMemo(() => findPreviousReport(reports, selected), [reports, selected]);
+  const selectedId = selected?.id ?? null;
+  const detailsKey = `${workspaceId}/${selectedId}`;
+  const currentDetails = details?.key === detailsKey ? details : null;
+
+  const show = useCallback((type: string, reportId: string | null) => {
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev);
+      if (type === ALL_TYPES) next.delete('type');
+      else next.set('type', type);
+      if (reportId) next.set('selected', reportId);
+      else next.delete('selected');
+      return next;
+    }, { replace: true });
+  }, [setSearchParams]);
+
+  // A report belongs to one workspace: switching to another one starts at its newest report.
+  const previousWorkspace = useRef<string | null>(null);
   useEffect(() => {
-    if (!isAuthenticated || location.pathname !== '/reports') return;
+    if (!currentWorkspace) return;
+    if (previousWorkspace.current && previousWorkspace.current !== currentWorkspace.id) show(filterType, null);
+    previousWorkspace.current = currentWorkspace.id;
+  }, [currentWorkspace, filterType, show]);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
     const ac = new AbortController();
     const load = async () => {
-      setLoadingList(true);
-      setError(null);
+      setRefreshing(true);
+      let error: string | null = null;
+      let loaded: ReportSummary[] | null = null;
       try {
-        const url = `${API_BASE_URL}/api/reports?workspace_id=${encodeURIComponent(workspaceId)}`;
-        const res = await authFetch(url, { signal: ac.signal });
-        if (ac.signal.aborted) return;
-        const json = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          setError((json.detail as string) || 'Unable to load reports.');
-          return;
-        }
-        const list = Array.isArray(json) ? json : [];
-        setReports(list);
-        const preferredId = searchParams.get('selected');
-        const preferred = list.find((r: ReportSummary) => r.id === preferredId);
-        setSelected(preferred ?? list[0] ?? null);
-      } catch (e: any) {
-        if (ac.signal.aborted || e?.name === 'AbortError') return;
-        setError(e?.message || 'Network error while loading reports.');
-      } finally {
-        if (!ac.signal.aborted) setLoadingList(false);
+        const res = await authFetch(`${API_BASE_URL}/api/reports?workspace_id=${encodeURIComponent(workspaceId)}`, { signal: ac.signal });
+        const json = await res.json().catch(() => null);
+        if (res.ok && Array.isArray(json)) loaded = json;
+        else error = typeof json?.detail === 'string' ? json.detail : 'Unable to load reports.';
+      } catch {
+        error = 'Could not reach the server to load reports.';
       }
+      if (ac.signal.aborted) return;
+      setList(prev => ({
+        workspaceId,
+        reports: loaded ?? (prev?.workspaceId === workspaceId ? prev.reports : []),
+        error,
+      }));
+      setRefreshing(false);
     };
     load();
     return () => ac.abort();
-  }, [isAuthenticated, location.pathname, authFetch, workspaceId, searchParams]);
-
-  const filteredReports = useMemo(() => {
-    if (filterType === 'all') return reports;
-    return reports.filter(r => r.type === filterType);
-  }, [reports, filterType]);
-
-  const previousReport = useMemo(() => {
-    if (!selected) return null;
-    const idx = reports.findIndex(r => r.id === selected.id);
-    if (idx === -1) return null;
-    const targetCollection = selected.primary_collection ?? null;
-    for (let i = idx + 1; i < reports.length; i += 1) {
-      const candidate = reports[i];
-      if (candidate.type !== selected.type) continue;
-      if ((candidate.primary_collection ?? null) !== targetCollection) continue;
-      return candidate;
-    }
-    return null;
-  }, [reports, selected]);
+  }, [isAuthenticated, authFetch, workspaceId, refreshCount]);
 
   useEffect(() => {
-    if (!selected) {
-      selectedIdRef.current = null;
-      setDetails(null);
-      setSummaryMeta(null);
-      return;
-    }
-    const reportId = selected.id;
-    selectedIdRef.current = reportId;
-    setDetails(null);
-    setLoadingDetails(true);
+    if (!selectedId) return;
+    const key = `${workspaceId}/${selectedId}`;
+    const url = `${API_BASE_URL}/api/reports/${encodeURIComponent(selectedId)}`;
+    const workspace = `workspace_id=${encodeURIComponent(workspaceId)}`;
     const ac = new AbortController();
-    const baseUrl = window.location.origin;
+    setDetails(null);
+    setCorrelationUrl(null);
+
     const loadDetails = async () => {
+      let error: string | null = null;
+      let payload: RunPayload | null = null;
       try {
-        const [detailsRes, summaryRes] = await Promise.all([
-          authFetch(`${API_BASE_URL}/api/reports/${reportId}?workspace_id=${encodeURIComponent(workspaceId)}`, { signal: ac.signal }),
-          authFetch(`${API_BASE_URL}/api/reports/${reportId}/summary?workspace_id=${encodeURIComponent(workspaceId)}&base_url=${encodeURIComponent(baseUrl)}`, { signal: ac.signal }),
-        ]);
-        if (ac.signal.aborted) return;
-        const json = await detailsRes.json().catch(() => null);
-        if (!detailsRes.ok || json == null) return;
-        if (selectedIdRef.current === reportId) setDetails(json as ReportDetails);
-        const summaryJson = await summaryRes.json().catch(() => null);
-        if (selectedIdRef.current === reportId && summaryJson && summaryRes.ok) {
-          setSummaryMeta({
-            correlation_dashboard_url: summaryJson.correlation_dashboard_url ?? null,
-            time_window_ts: summaryJson.time_window_ts ?? null,
-          });
-        } else if (selectedIdRef.current === reportId) {
-          setSummaryMeta(null);
-        }
+        const res = await authFetch(`${url}?${workspace}`, { signal: ac.signal });
+        const json = await res.json().catch(() => null);
+        if (res.ok && json) payload = json as RunPayload;
+        else error = typeof json?.detail === 'string' ? json.detail : 'Unable to load this report.';
       } catch {
-        // ignore (incl. AbortError)
-      } finally {
-        if (selectedIdRef.current === reportId && !ac.signal.aborted) setLoadingDetails(false);
+        error = 'Could not reach the server to load this report.';
+      }
+      if (!ac.signal.aborted) setDetails({ key, payload, error });
+    };
+    // Only adds an optional link, so the report is shown without waiting for it.
+    const loadCorrelationLink = async () => {
+      try {
+        const res = await authFetch(`${url}/summary?${workspace}`, { signal: ac.signal });
+        const json = await res.json();
+        if (res.ok && !ac.signal.aborted) setCorrelationUrl(json?.correlation_dashboard_url ?? null);
+      } catch {
+        // the link stays hidden
       }
     };
     loadDetails();
+    loadCorrelationLink();
     return () => ac.abort();
-  }, [selected, authFetch, workspaceId]);
+  }, [selectedId, authFetch, workspaceId, retryCount]);
 
   const exportJson = () => {
-    if (!selected || !details) return;
-    const blob = new Blob([JSON.stringify(details, null, 2)], { type: 'application/json' });
+    if (!selected || !currentDetails?.payload) return;
+    const blob = new Blob([JSON.stringify(currentDetails.payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -131,31 +136,37 @@ export const ReportsPage: React.FC = () => {
     addToast('Report exported', 'success');
   };
 
-  const exportPrint = () => {
-    window.print();
-  };
+  const isMissing = Boolean(
+    wantedId && currentWorkspace && currentList && !currentList.error && !refreshing && !reports.some(r => r.id === wantedId),
+  );
 
   return (
     <div className="app-main__content">
       <ReportListSection
         filterType={filterType}
-        onFilterChange={setFilterType}
-        reports={filteredReports}
+        onFilterChange={type => show(type, pickReport(reports, type, selectedId)?.id ?? null)}
+        reports={visibleReports}
         selected={selected}
-        onSelect={setSelected}
-        error={error}
-        loading={loadingList}
+        onSelect={report => show(filterType, report.id)}
+        error={currentList?.error ?? null}
+        notice={isMissing ? 'The report in this link was not found in this workspace.' : null}
+        loading={!currentList}
+        refreshing={refreshing}
+        onRefresh={() => setRefreshCount(n => n + 1)}
       />
-      <ReportSelectedSection
-        selected={selected}
-        details={details}
-        loading={loadingDetails}
-        summaryMeta={summaryMeta}
-        onExportJson={exportJson}
-        onExportPrint={exportPrint}
-        previousReport={previousReport}
-        onSelectPrevious={setSelected}
-      />
+      {selected && (
+        <ReportSelectedSection
+          selected={selected}
+          details={currentDetails?.payload ?? null}
+          error={currentDetails?.error ?? null}
+          onRetry={() => setRetryCount(n => n + 1)}
+          correlationUrl={correlationUrl}
+          onExportJson={exportJson}
+          onExportPrint={() => window.print()}
+          previousReport={previousReport}
+          onSelectPrevious={report => show(filterType, report.id)}
+        />
+      )}
     </div>
   );
 };

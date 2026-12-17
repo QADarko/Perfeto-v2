@@ -81,8 +81,8 @@ export const RequestTableSection: React.FC<RequestTableSectionProps> = ({
                     {req.method}
                   </span>
                 </td>
-                <td>{req.name_path}</td>
-                <td style={{ maxWidth: 280, overflow: 'hidden', textOverflow: 'ellipsis' }} title={req.url}>
+                <td className="table__wrap-text">{req.name_path}</td>
+                <td className="table__clip" title={req.url}>
                   {req.url}
                 </td>
                 <td>

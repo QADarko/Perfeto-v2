@@ -10,6 +10,11 @@ from typing import Dict, Optional
 import dataclasses
 
 
+# How much of a response body is kept in run results and reports (characters).
+SAVED_BODY_CHARS_SINGLE = 1_000_000
+SAVED_BODY_CHARS_COLLECTION = 20_000  # per request: a collection run can hold hundreds
+
+
 @dataclasses.dataclass
 class HttpResult:
     ok: bool
@@ -18,6 +23,10 @@ class HttpResult:
     headers: Dict[str, str]
     body_text: str
     error: Optional[str]
+
+
+def private_addresses_allowed() -> bool:
+    return os.environ.get("PERFETO_ENV", "").strip().lower() != "production"
 
 
 def http_request(
@@ -29,8 +38,7 @@ def http_request(
 ) -> HttpResult:
     try:
         from perfeto.ssrf import is_url_allowed
-        allow_private = os.environ.get("PERFETO_ENV", "").strip().lower() != "production"
-        ok, err = is_url_allowed(url, allow_private_in_dev=allow_private)
+        ok, err = is_url_allowed(url, allow_private_in_dev=private_addresses_allowed())
         if not ok:
             return HttpResult(ok=False, status=None, elapsed_ms=0, headers={}, body_text="", error=err)
     except ImportError:

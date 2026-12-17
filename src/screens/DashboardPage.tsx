@@ -6,18 +6,9 @@ import { KpiCard } from '../components/ui/KpiCard';
 import { Card } from '../components/ui/Card';
 import { Table } from '../components/ui/Table';
 import { Button } from '../components/ui/Button';
-import { StatusPill } from '../components/ui/StatusPill';
+import { ReportStatus, type ReportSummary } from '../components/reports/ReportListSection';
 import { formatDurationMs, formatDateTimeUTC } from '../utils/reportFormat';
-
-type ReportSummary = {
-  id: string;
-  filename: string;
-  type: string;
-  started_at?: string;
-  finished_at?: string;
-  primary_collection?: string | null;
-  status?: string | null;
-};
+import { getReportTypeLabel } from '../utils/reportLabels';
 
 type DashboardStats = {
   total_runs: number;
@@ -30,7 +21,7 @@ type DashboardStats = {
   runs_last_7_days: number;
 };
 
-function parseDurationMs(started?: string, finished?: string): number | null {
+function parseDurationMs(started?: string | null, finished?: string | null): number | null {
   if (!started || !finished) return null;
   try {
     const a = new Date(started).getTime();
@@ -231,12 +222,11 @@ export const DashboardPage: React.FC = () => {
                 <tbody>
                   {reports.slice(0, 20).map(r => {
                     const durMs = parseDurationMs(r.started_at, r.finished_at);
-                    const status = (r.status === 'failed' || r.status === 'warning') ? r.status : 'passed';
                     return (
                       <tr key={r.id}>
-                        <td>{r.primary_collection ?? '—'}</td>
-                        <td>{r.type === 'functional' ? 'API' : r.type === 'suite' ? 'Suite' : r.type === 'single' ? 'Single request' : r.type}</td>
-                        <td><StatusPill status={status} /></td>
+                        <td className="table__clip" title={r.primary_collection ?? undefined}>{r.primary_collection ?? '—'}</td>
+                        <td>{getReportTypeLabel(r.type, r.parts)}</td>
+                        <td><ReportStatus status={r.status} /></td>
                         <td>{r.started_at ? formatDateTimeUTC(r.started_at) : '—'}</td>
                         <td>{durMs != null ? formatDurationMs(durMs) : '—'}</td>
                         <td>

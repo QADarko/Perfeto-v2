@@ -163,6 +163,9 @@ def get_failure_reasons(
             )
         if weak > 0:
             reasons.append(f"{weak} endpoint(s) with weak or missing security headers.")
+        advanced = int(payload.get("advanced_issues") or 0)
+        if advanced > 0:
+            reasons.append(f"{advanced} issue(s) found by the advanced security checks.")
 
     elif run_type == "suite":
         api = payload.get("api") or {}

@@ -170,6 +170,7 @@ def run_functional(
     env: Dict[str, Any],
     timeout_s: int,
     collection_checks: Optional[List[Dict[str, Any]]] = None,
+    body_chars: int = http.SAVED_BODY_CHARS_COLLECTION,
 ) -> Dict[str, Any]:
     results: List[Dict[str, Any]] = []
     started = now_iso()
@@ -193,7 +194,7 @@ def run_functional(
             "error": res.error,
             "assertions": assert_details,
             "response_headers": res.headers,
-            "body_preview": (res.body_text or "")[:2000] if res.body_text else None,
+            "body_preview": (res.body_text or "")[:body_chars] if res.body_text else None,
         })
     finished = now_iso()
     latencies = [x["elapsed_ms"] for x in results if isinstance(x.get("elapsed_ms"), (int, float))]
@@ -518,21 +519,22 @@ def run_load(
             total_planned += stage_total
             stages_to_run.append(st)
     elif stress and stress.get("enabled"):
+        max_vus = min(int(stress.get("max_vus") or MAX_VUS_CAP), MAX_VUS_CAP)
         step_vus = int(stress.get("step_vus") or max(1, vus))
         step_dur = int(stress.get("step_duration_s") or max(10, duration_s))
-        max_dur = int(stress.get("max_duration_s") or max(60, duration_s))
-        current_vus = max(1, vus)
+        max_dur = min(int(stress.get("max_duration_s") or max(60, duration_s)), MAX_DURATION_CAP)
+        current_vus = min(max(1, vus), max_vus)
         elapsed = 0
         while elapsed < max_dur:
             stages_to_run.append({
                 "executor": "constant-vus",
                 "vus": current_vus,
-                "duration_s": step_dur,
+                "duration_s": min(step_dur, max_dur - elapsed),
                 "ramp_up_s": 0,
                 "warmup_s": 0,
                 "graceful_stop_s": 0,
             })
-            current_vus += max(1, step_vus)
+            current_vus = min(current_vus + max(1, step_vus), max_vus)
             elapsed += step_dur
     else:
         stages_to_run = [{
@@ -583,7 +585,7 @@ def run_load(
     fail_count = len(all_samples) - ok_count
     rate_limit_count = sum(1 for s in all_samples if _rate_limit_detected(s))
     n_samples = len(all_samples)
-    total_duration = sum(int(s.get("duration_s") or 0) for s in stages_to_run) or duration_s
+    total_duration = sum(s["duration_s"] for s in stage_summaries) or duration_s  # only stages that really ran
     p_all = percentiles_all(latencies) if latencies else {}
     summary = {
         "type": "load",

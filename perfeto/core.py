@@ -1,7 +1,7 @@
 # Core: thin re-export from perfeto modules for backward compatibility.
 from __future__ import annotations
 
-from perfeto import assertions, http, metrics, runners, security, utils
+from perfeto import assertions, execution, http, metrics, runners, security, utils
 from perfeto.postman import RequestDef, parse_postman_collection, to_request_defs
 from perfeto.reporting import save_run_and_report, generate_report
 from perfeto.assertions import Assertion, parse_assertions, run_assertions
@@ -61,3 +61,6 @@ percentile = runners.percentile
 
 # Metrics (intelligence layer)
 compute_scores = metrics.compute_scores
+
+# All selected test types in one call
+run_selected_tests = execution.run_selected_tests

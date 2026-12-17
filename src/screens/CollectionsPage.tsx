@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { API_BASE_URL, useAuthenticatedFetch } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { CollectionBuilder } from '../components/collections/CollectionBuilder';
 import { CollectionListSection } from '../components/collections/CollectionListSection';
 import { RequestTableSection } from '../components/collections/RequestTableSection';
 import { RequestEditor } from '../components/request/RequestEditor';
@@ -10,7 +11,7 @@ import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import type { RequestSummary } from '../components/layout/WorkspaceSidebar';
 
 export const CollectionsPage: React.FC = () => {
-  const { collections, selectedCollection, refreshCollections, currentWorkspace } = useWorkspace();
+  const { collections, selectedCollection, setSelectedCollection, refreshCollections, currentWorkspace } = useWorkspace();
   const authFetch = useAuthenticatedFetch();
   const { addToast } = useToast();
   const navigate = useNavigate();
@@ -21,6 +22,9 @@ export const CollectionsPage: React.FC = () => {
   const [editorMode, setEditorMode] = useState<'create' | 'edit' | null>(null);
   const [editingNamePath, setEditingNamePath] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<{ open: boolean; title: string; message: string; onConfirm: () => void }>({ open: false, title: '', message: '', onConfirm: () => {} });
+
+  /** Collection to add requests to; '' to build a new one; null when the dialog is closed. */
+  const [buildTarget, setBuildTarget] = useState<string | null>(null);
 
   const workspaceId = currentWorkspace?.id ?? 'default';
 
@@ -44,6 +48,8 @@ export const CollectionsPage: React.FC = () => {
         initialScope: 'single',
         initialUrl: req.url,
         initialMethod: req.method,
+        initialNamePath: req.name_path,
+        initialWorkspaceId: workspaceId,
         initialMode: mode,
       },
     });
@@ -127,7 +133,23 @@ export const CollectionsPage: React.FC = () => {
         onSubmitRename={submitRename}
         onDeleteClick={handleDeleteClick}
         deleting={deleting}
+        onBuild={() => setBuildTarget('')}
+        onAddRequests={setBuildTarget}
       />
+
+      {buildTarget !== null && (
+        <CollectionBuilder
+          collections={collections}
+          target={buildTarget || null}
+          workspaceId={workspaceId}
+          onClose={() => setBuildTarget(null)}
+          onSaved={async name => {
+            setBuildTarget(null);
+            await refreshCollections();
+            setSelectedCollection(name);
+          }}
+        />
+      )}
 
       <RequestTableSection
         selectedCollection={selectedCollection}
